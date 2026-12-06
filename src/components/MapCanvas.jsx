@@ -1,0 +1,1493 @@
+import { Fragment, useEffect, useMemo, useState } from "react";
+import L from "leaflet";
+import {
+  MapContainer,
+  Marker,
+  Polyline,
+  TileLayer,
+  Tooltip,
+  ZoomControl,
+  useMap,
+  useMapEvents,
+} from "react-leaflet";
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Eye,
+  EyeOff,
+  Flag,
+  GitBranch,
+  MapPin,
+  Pause,
+  Play,
+  RotateCcw,
+  Route,
+  SkipForward,
+  StepBack,
+  StepForward,
+  Trash2,
+  X,
+} from "lucide-react";
+import { DEFAULT_MAP_CENTER, DEFAULT_MAP_ZOOM } from "../data/presets";
+import {
+  createEdgeId,
+  estimateDurationMin,
+  haversineDistanceKm,
+} from "../utils/geo";
+import { getEdgePolyline } from "../utils/roadRouting";
+
+const OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+const OSM_ATTRIBUTION =
+  '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+
+const MAP_MODES = [
+  {
+    id: "add-depot",
+    label: "Tambah Depot",
+    hint: "Klik peta untuk menempatkan titik awal Depot",
+    icon: Flag,
+  },
+  {
+    id: "add-stop",
+    label: "Tambah Lokasi",
+    hint: "Klik peta untuk menambah titik pengantaran (maks. 9)",
+    icon: MapPin,
+  },
+  {
+    id: "connect-edge",
+    label: "Hubungkan Jalur",
+    hint: "Klik dua titik berurutan untuk membuat jalur",
+    icon: GitBranch,
+  },
+];
+
+function createNodeIcon({
+  type,
+  badgeText,
+  visitOrder,
+  isConnectSource,
+  isSelected,
+  isActiveSearchNode,
+}) {
+  const isDepot = type === "depot";
+  const hasOrder = !isDepot && Number.isInteger(visitOrder);
+  const bgColor = isDepot
+    ? "#0E0C0C"
+    : hasOrder || isActiveSearchNode
+      ? "#991B1B"
+      : "#3A3232";
+  const borderRadius = isDepot ? "5px" : "9999px";
+
+  const ringStyle = isActiveSearchNode
+    ? "box-shadow: 0 0 0 4px rgba(239,68,68,0.42), 0 0 0 2px #EF4444, 0 2px 8px rgba(0,0,0,0.55);"
+    : isConnectSource
+      ? "box-shadow: 0 0 0 3px #EF4444, 0 2px 6px rgba(0,0,0,0.5);"
+      : isSelected
+        ? "box-shadow: 0 0 0 3px #F5F0EE, 0 2px 6px rgba(0,0,0,0.5);"
+        : hasOrder
+          ? "box-shadow: 0 0 0 2px #EF4444, 0 2px 6px rgba(0,0,0,0.45);"
+          : "box-shadow: 0 2px 6px rgba(0,0,0,0.45);";
+
+  const size = isDepot ? 30 : 28;
+  const fontSize = isDepot ? 12 : 11;
+
+  const orderBadgeHtml = hasOrder
+    ? `<span style="
+        position:absolute;
+        top:-8px;
+        right:-8px;
+        min-width:18px;
+        height:18px;
+        padding:0 4px;
+        border-radius:3px;
+        background:#DC2626;
+        border:2px solid #141111;
+        color:#FAF8F6;
+        display:flex;
+        align-items:center;
+        justify-content:center;
+        font-family:'JetBrains Mono', monospace;
+        font-size:10px;
+        font-weight:700;
+        line-height:1;
+        box-shadow:0 1px 3px rgba(0,0,0,0.5);
+      ">${visitOrder}</span>`
+    : "";
+
+  return L.divIcon({
+    className: "",
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size / 2],
+    html: `<div style="position:relative;width:${size}px;height:${size}px;">
+      <div style="
+        width:${size}px;
+        height:${size}px;
+        border-radius:${borderRadius};
+        background:${bgColor};
+        border:2.5px solid #F5F0EE;
+        color:#F5F0EE;
+        display:flex;
+        align-items:center;
+        justify-content:center;
+        font-family:'JetBrains Mono', monospace;
+        font-size:${fontSize}px;
+        font-weight:600;
+        line-height:1;
+        ${ringStyle}
+      ">${badgeText}</div>
+      ${orderBadgeHtml}
+    </div>`,
+  });
+}
+
+const pendingPinIcon = L.divIcon({
+  className: "",
+  iconSize: [22, 22],
+  iconAnchor: [11, 11],
+  html: `<div style="
+    width:22px;
+    height:22px;
+    border-radius:9999px;
+    background:rgba(239,68,68,0.24);
+    border:2px dashed #EF4444;
+  "></div>`,
+});
+
+function MapInteractionLayer({ activeMode, onMapClick }) {
+  const map = useMap();
+
+  useEffect(() => {
+    const container = map.getContainer();
+    if (activeMode === "add-depot" || activeMode === "add-stop") {
+      container.classList.add("map-cursor-crosshair");
+    } else {
+      container.classList.remove("map-cursor-crosshair");
+    }
+    return () => container.classList.remove("map-cursor-crosshair");
+  }, [map, activeMode]);
+
+  useMapEvents({
+    click(e) {
+      onMapClick(e.latlng);
+    },
+  });
+
+  return null;
+}
+
+function FitBoundsController({ nodes, fitTrigger }) {
+  const map = useMap();
+
+  useEffect(() => {
+    if (!fitTrigger || nodes.length === 0) return;
+    if (nodes.length === 1) {
+      map.flyTo([nodes[0].lat, nodes[0].lng], 14, { duration: 0.45 });
+      return;
+    }
+    const bounds = L.latLngBounds(nodes.map((n) => [n.lat, n.lng]));
+    map.fitBounds(bounds, { padding: [64, 64], maxZoom: 15, animate: true });
+  }, [fitTrigger, map, nodes]);
+
+  return null;
+}
+
+function MapResizeController({ resizeSignal }) {
+  const map = useMap();
+
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => {
+      map.invalidateSize({ animate: false });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [map, resizeSignal]);
+
+  return null;
+}
+
+export default function MapCanvas({
+  nodes,
+  edges,
+  ucsResult,
+  activeFrame,
+  frameIndex = 0,
+  totalFrames = 0,
+  isAnimating = false,
+  playbackSpeed = "normal",
+  onTogglePlayPause,
+  onReplayAnimation,
+  onSkipAnimation,
+  onStepPrev,
+  onStepNext,
+  onScrubFrame,
+  onChangePlaybackSpeed,
+  resizeSignal,
+  activeMode,
+  onSelectMode,
+  showEdgeLabels,
+  onToggleEdgeLabels,
+  followRoads = true,
+  onToggleFollowRoads,
+  fitTrigger,
+  statusNotice,
+  limitWarning,
+  onDismissLimitWarning,
+  onSetDepot,
+  onAddStop,
+  onUpdateNode,
+  onDeleteNode,
+  onConnectNodes,
+  onUpdateEdge,
+  onDeleteEdge,
+  selectedEdgeId,
+  onSelectEdge,
+}) {
+  const [pendingStopCoord, setPendingStopCoord] = useState(null);
+  const [newStopName, setNewStopName] = useState("");
+  const [newStopPackages, setNewStopPackages] = useState("4");
+
+  const [connectSourceId, setConnectSourceId] = useState(null);
+  const [selectedNodeId, setSelectedNodeId] = useState(null);
+  const [showStepDetails, setShowStepDetails] = useState(false);
+
+  const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const edgeMap = useMemo(() => new Map(edges.map((e) => [e.id, e])), [edges]);
+
+  const stopIndexMap = useMemo(() => {
+    const map = new Map();
+    let idx = 1;
+    for (const node of nodes) {
+      if (node.type === "stop") {
+        map.set(node.id, idx++);
+      }
+    }
+    return map;
+  }, [nodes]);
+
+  const isExploringPlayback = Boolean(activeFrame && !activeFrame.isGoal);
+  const optimalRoute =
+    ucsResult?.success && !isExploringPlayback ? ucsResult.route : null;
+
+  const explorationPositions = useMemo(() => {
+    if (!isExploringPlayback || !activeFrame?.pathNodeIds) return [];
+    const ids = activeFrame.pathNodeIds;
+    if (ids.length < 2) return [];
+
+    const stitched = [];
+    for (let i = 0; i < ids.length - 1; i += 1) {
+      const u = nodeMap.get(ids[i]);
+      const v = nodeMap.get(ids[i + 1]);
+      if (!u || !v) continue;
+      const edge = edgeMap.get(createEdgeId(u.id, v.id));
+      const segPoints = getEdgePolyline(edge, u, v, followRoads);
+      if (stitched.length > 0 && segPoints.length > 0) {
+        stitched.push(...segPoints.slice(1));
+      } else {
+        stitched.push(...segPoints);
+      }
+    }
+    return stitched;
+  }, [isExploringPlayback, activeFrame, nodeMap, edgeMap, followRoads]);
+
+  const frontierSegments = useMemo(() => {
+    if (!isExploringPlayback || !activeFrame?.evaluatedNeighbors) return [];
+    const origin = nodeMap.get(activeFrame.nodeId);
+    if (!origin) return [];
+    return activeFrame.evaluatedNeighbors
+      .filter((nb) => nb.action === "push")
+      .map((nb) => {
+        const target = nodeMap.get(nb.toNodeId);
+        if (!target) return null;
+        const edge = edgeMap.get(nb.edgeId);
+        return {
+          key: `${activeFrame.iteration}-${nb.edgeId}-${nb.toNodeId}`,
+          positions: getEdgePolyline(edge, origin, target, followRoads),
+        };
+      })
+      .filter(Boolean);
+  }, [isExploringPlayback, activeFrame, nodeMap, edgeMap, followRoads]);
+
+  const optimalEdgeIdSet = useMemo(() => {
+    if (!optimalRoute) return new Set();
+    return new Set(optimalRoute.pathEdges.map((seg) => seg.edgeId));
+  }, [optimalRoute]);
+
+  // Cost aktual tiap segmen rute optimal (dihitung UCS dengan sisa muatan saat melintas).
+  // Edge yang dilewati lebih dari sekali menampilkan setiap cost-nya.
+  const routeCostByEdge = useMemo(() => {
+    const map = new Map();
+    if (!optimalRoute) return map;
+    for (const seg of optimalRoute.pathEdges) {
+      if (!map.has(seg.edgeId)) map.set(seg.edgeId, []);
+      map.get(seg.edgeId).push(seg.stepCost);
+    }
+    return map;
+  }, [optimalRoute]);
+
+  const visitOrderMap = useMemo(() => {
+    const map = new Map();
+    if (!optimalRoute) return map;
+    optimalRoute.visitedStopsOrder.forEach((nodeId, idx) => {
+      map.set(nodeId, idx + 1);
+    });
+    return map;
+  }, [optimalRoute]);
+
+  const selectedEdge = useMemo(
+    () => edges.find((e) => e.id === selectedEdgeId) ?? null,
+    [edges, selectedEdgeId],
+  );
+
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedNodeId) ?? null,
+    [nodes, selectedNodeId],
+  );
+
+  const activeConnectSourceId =
+    activeMode === "connect-edge" ? connectSourceId : null;
+  const activePendingStopCoord =
+    activeMode === "add-stop" ? pendingStopCoord : null;
+
+  const handleMapClick = (latlng) => {
+    if (activeMode === "add-depot") {
+      setSelectedNodeId(null);
+      onSelectEdge(null);
+      onSetDepot(latlng.lat, latlng.lng);
+      return;
+    }
+
+    if (activeMode === "add-stop") {
+      const currentStopCount = nodes.filter((n) => n.type === "stop").length;
+      if (currentStopCount >= 9) {
+        onAddStop(null);
+        return;
+      }
+      setSelectedNodeId(null);
+      onSelectEdge(null);
+      setPendingStopCoord({ lat: latlng.lat, lng: latlng.lng });
+      setNewStopName(`Lokasi ${currentStopCount + 1}`);
+      setNewStopPackages("4");
+      return;
+    }
+
+    setConnectSourceId(null);
+    setSelectedNodeId(null);
+    onSelectEdge(null);
+  };
+
+  const handleNodeClick = (node) => {
+    if (activeMode === "connect-edge") {
+      setPendingStopCoord(null);
+      setSelectedNodeId(null);
+
+      if (!activeConnectSourceId) {
+        setConnectSourceId(node.id);
+        return;
+      }
+
+      if (activeConnectSourceId === node.id) {
+        setConnectSourceId(null);
+        return;
+      }
+
+      onConnectNodes(activeConnectSourceId, node.id);
+      setConnectSourceId(null);
+      return;
+    }
+
+    setPendingStopCoord(null);
+    onSelectEdge(null);
+    setSelectedNodeId(node.id);
+  };
+
+  const handleSubmitNewStop = (e) => {
+    e.preventDefault();
+    if (!activePendingStopCoord) return;
+    const trimmedName = newStopName.trim() || `Lokasi ${nodes.length}`;
+    const parsedPackages = Math.max(1, parseInt(newStopPackages, 10) || 1);
+
+    onAddStop({
+      lat: activePendingStopCoord.lat,
+      lng: activePendingStopCoord.lng,
+      name: trimmedName,
+      packages: parsedPackages,
+    });
+    setPendingStopCoord(null);
+  };
+
+  const currentModeObj =
+    MAP_MODES.find((m) => m.id === activeMode) ?? MAP_MODES[1];
+  const connectSourceNode = activeConnectSourceId
+    ? nodeMap.get(activeConnectSourceId)
+    : null;
+
+  return (
+    <main
+      aria-label="Kanvas Peta Graph Pengantaran"
+      className="flex-1 min-w-0 relative flex flex-col overflow-hidden bg-[#141111]"
+    >
+      {/* Interactive Leaflet Viewport */}
+      <div className="flex-1 relative overflow-hidden">
+        <MapContainer
+          center={DEFAULT_MAP_CENTER}
+          zoom={DEFAULT_MAP_ZOOM}
+          zoomControl={false}
+          className="h-full w-full z-0"
+        >
+          <TileLayer
+            url={OSM_TILE_URL}
+            attribution={OSM_ATTRIBUTION}
+            maxZoom={19}
+          />
+          <ZoomControl position="bottomright" />
+          <MapInteractionLayer
+            activeMode={activeMode}
+            onMapClick={handleMapClick}
+          />
+          <FitBoundsController nodes={nodes} fitTrigger={fitTrigger} />
+          <MapResizeController resizeSignal={resizeSignal} />
+
+          {/* Base Graph Edges */}
+          {edges.map((edge) => {
+            const fromNode = nodeMap.get(edge.from);
+            const toNode = nodeMap.get(edge.to);
+            if (!fromNode || !toNode) return null;
+
+            const isSelected = edge.id === selectedEdgeId;
+            const isOptimal = optimalEdgeIdSet.has(edge.id);
+            const routeCosts = routeCostByEdge.get(edge.id);
+
+            const tooltipClass = isSelected
+              ? "edge-weight-tooltip edge-weight-tooltip-selected"
+              : isOptimal
+                ? "edge-weight-tooltip edge-weight-tooltip-optimal"
+                : "edge-weight-tooltip";
+
+            const positions = getEdgePolyline(
+              edge,
+              fromNode,
+              toNode,
+              followRoads,
+            );
+
+            const hasActiveRouteOverlay = Boolean(
+              optimalRoute || isExploringPlayback,
+            );
+
+            return (
+              <Fragment
+                key={`${edge.id}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
+              >
+                {!isOptimal && (
+                  <Polyline
+                    positions={positions}
+                    interactive={false}
+                    pathOptions={{
+                      color: "#141111",
+                      weight: isSelected ? 8 : hasActiveRouteOverlay ? 5 : 6.25,
+                      opacity: isSelected
+                        ? 0.92
+                        : hasActiveRouteOverlay
+                          ? 0.55
+                          : 0.85,
+                      lineCap: "round",
+                      lineJoin: "round",
+                    }}
+                  />
+                )}
+                <Polyline
+                  positions={positions}
+                  pathOptions={{
+                    color: isSelected ? "#F5F0EE" : "#6096C8",
+                    weight: isSelected
+                      ? 4.25
+                      : hasActiveRouteOverlay
+                        ? 2.5
+                        : 3.25,
+                    dashArray: isSelected || isOptimal ? undefined : "7 5",
+                    opacity: isSelected
+                      ? 1
+                      : isOptimal
+                        ? 0.18
+                        : hasActiveRouteOverlay
+                          ? 0.55
+                          : 0.92,
+                    lineCap: "round",
+                    lineJoin: "round",
+                  }}
+                  eventHandlers={{
+                    click: (e) => {
+                      L.DomEvent.stopPropagation(e);
+                      setPendingStopCoord(null);
+                      setSelectedNodeId(null);
+                      onSelectEdge(edge.id);
+                    },
+                  }}
+                >
+                  {showEdgeLabels && (
+                    <Tooltip
+                      permanent
+                      direction="center"
+                      className={tooltipClass}
+                    >
+                      {edge.distanceKm.toFixed(1)} km ·{" "}
+                      {edge.durationMin.toFixed(0)} mnt
+                      {routeCosts &&
+                        ` · C ${routeCosts.map((c) => c.toFixed(3)).join(" + ")}`}
+                    </Tooltip>
+                  )}
+                </Polyline>
+              </Fragment>
+            );
+          })}
+
+          {/* Live UCS Step-by-Step Exploration Overlay */}
+          {isExploringPlayback &&
+            frontierSegments.map((seg) => (
+              <Polyline
+                key={seg.key}
+                positions={seg.positions}
+                interactive={false}
+                pathOptions={{
+                  color: "#EF4444",
+                  weight: 3,
+                  dashArray: "5 5",
+                  opacity: 0.9,
+                }}
+              />
+            ))}
+
+          {isExploringPlayback && explorationPositions.length >= 2 && (
+            <Fragment>
+              <Polyline
+                positions={explorationPositions}
+                interactive={false}
+                pathOptions={{
+                  color: "#141111",
+                  weight: 7,
+                  opacity: 0.92,
+                  lineCap: "round",
+                  lineJoin: "round",
+                }}
+              />
+              <Polyline
+                positions={explorationPositions}
+                interactive={false}
+                pathOptions={{
+                  color: "#EF4444",
+                  weight: 3.75,
+                  opacity: 0.96,
+                  lineCap: "round",
+                  lineJoin: "round",
+                }}
+              />
+            </Fragment>
+          )}
+
+          {/* Optimal UCS Route Overlay (Dark Casing + Signal Red Stroke) */}
+          {optimalRoute &&
+            optimalRoute.pathEdges.map((seg, idx) => {
+              const fromNode = nodeMap.get(seg.from);
+              const toNode = nodeMap.get(seg.to);
+              if (!fromNode || !toNode) return null;
+              const edge = edgeMap.get(seg.edgeId);
+              const positions = getEdgePolyline(
+                edge,
+                fromNode,
+                toNode,
+                followRoads,
+              );
+              return (
+                <Fragment key={`opt-seg-${idx}-${seg.edgeId}`}>
+                  <Polyline
+                    positions={positions}
+                    interactive={false}
+                    pathOptions={{
+                      color: "#141111",
+                      weight: 8.5,
+                      opacity: 0.92,
+                      lineCap: "round",
+                      lineJoin: "round",
+                    }}
+                  />
+                  <Polyline
+                    positions={positions}
+                    pathOptions={{
+                      color: "#EF4444",
+                      weight: 4.5,
+                      opacity: 1,
+                      lineCap: "round",
+                      lineJoin: "round",
+                    }}
+                    eventHandlers={{
+                      click: (e) => {
+                        L.DomEvent.stopPropagation(e);
+                        setPendingStopCoord(null);
+                        setSelectedNodeId(null);
+                        onSelectEdge(seg.edgeId);
+                      },
+                    }}
+                  />
+                </Fragment>
+              );
+            })}
+
+          {/* Pending Stop Placement Preview */}
+          {activePendingStopCoord && (
+            <Marker
+              position={[
+                activePendingStopCoord.lat,
+                activePendingStopCoord.lng,
+              ]}
+              icon={pendingPinIcon}
+              interactive={false}
+            />
+          )}
+
+          {/* Graph Nodes */}
+          {nodes.map((node) => {
+            const isDepot = node.type === "depot";
+            const visitOrder = visitOrderMap.get(node.id);
+            const badgeText = isDepot
+              ? "D"
+              : String(stopIndexMap.get(node.id) ?? "");
+            const isConnectSource = activeConnectSourceId === node.id;
+            const isSelected = selectedNodeId === node.id;
+            const isActiveSearchNode =
+              isExploringPlayback && activeFrame?.nodeId === node.id;
+
+            return (
+              <Marker
+                key={`${node.id}-${visitOrder ?? "none"}-${isActiveSearchNode ? "scan" : "idle"}`}
+                position={[node.lat, node.lng]}
+                zIndexOffset={isActiveSearchNode ? 900 : isDepot ? 800 : 700}
+                icon={createNodeIcon({
+                  type: node.type,
+                  badgeText,
+                  visitOrder,
+                  isConnectSource,
+                  isSelected,
+                  isActiveSearchNode,
+                })}
+                eventHandlers={{
+                  click: (e) => {
+                    L.DomEvent.stopPropagation(e);
+                    handleNodeClick(node);
+                  },
+                }}
+              >
+                <Tooltip
+                  direction="top"
+                  offset={[0, isDepot ? -16 : -15]}
+                  className="node-name-tooltip"
+                >
+                  {visitOrder && (
+                    <span className="mr-1.5 font-mono text-[10px] font-bold text-[#F87171]">
+                      #{visitOrder}
+                    </span>
+                  )}
+                  <span>{node.name}</span>
+                  {!isDepot && (
+                    <span className="ml-1.5 font-mono text-[10px] text-[#B3A6A2]">
+                      ({node.packages} pkt)
+                    </span>
+                  )}
+                </Tooltip>
+              </Marker>
+            );
+          })}
+        </MapContainer>
+
+        {/* Top-Left Floating Map Tool Dock */}
+        <div className="absolute top-3.5 left-3.5 z-[1000] flex flex-col items-start gap-1.5 max-w-[calc(100%-260px)]">
+          <div
+            role="radiogroup"
+            aria-label="Alat penyunting graph di peta"
+            className="inline-flex items-center p-0.5 rounded-[4px] bg-[#141111] border border-[#332B2B] shadow-md"
+          >
+            {MAP_MODES.map((mode) => {
+              const Icon = mode.icon;
+              const isActive = activeMode === mode.id;
+              return (
+                <button
+                  key={mode.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={isActive}
+                  onClick={() => onSelectMode(mode.id)}
+                  className={`h-8 px-2.5 rounded-[3px] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
+                    isActive
+                      ? "bg-[#991B1B] text-[#FAF8F6]"
+                      : "text-[#B3A6A2] hover:text-[#F5F0EE] hover:bg-[#1E1919]"
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+                  <span>{mode.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="px-2.5 py-1 rounded-[3px] bg-[#141111]/95 border border-[#332B2B] text-[11px] text-[#B3A6A2] shadow-sm">
+            {activeMode === "connect-edge" && connectSourceNode ? (
+              <span>
+                Asal:{" "}
+                <strong className="font-semibold text-[#FCA5A5]">
+                  {connectSourceNode.name}
+                </strong>{" "}
+                — klik titik tujuan
+              </span>
+            ) : (
+              <span>{currentModeObj.hint}</span>
+            )}
+          </div>
+        </div>
+
+        {/* Top-Right Display Controls */}
+        <div className="absolute top-3.5 right-3.5 z-[1000] flex items-center gap-1.5">
+          {onToggleFollowRoads && (
+            <button
+              type="button"
+              onClick={onToggleFollowRoads}
+              aria-pressed={followRoads}
+              title={
+                followRoads
+                  ? "Menampilkan jalur mengikuti ruas jalan raya"
+                  : "Menampilkan garis lurus graph"
+              }
+              className={`h-8 px-2.5 rounded-[4px] border text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors duration-150 cursor-pointer ${
+                followRoads
+                  ? "bg-[#282222] border-[#6B5E5B] text-[#F5F0EE]"
+                  : "bg-[#141111] border-[#332B2B] text-[#B3A6A2] hover:bg-[#1E1919] hover:text-[#F5F0EE]"
+              }`}
+            >
+              <Route className="w-3.5 h-3.5" strokeWidth={1.75} />
+              Ikuti Jalan
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onToggleEdgeLabels}
+            aria-pressed={showEdgeLabels}
+            className={`h-8 px-2.5 rounded-[4px] border text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors duration-150 cursor-pointer ${
+              showEdgeLabels
+                ? "bg-[#282222] border-[#6B5E5B] text-[#F5F0EE]"
+                : "bg-[#141111] border-[#332B2B] text-[#B3A6A2] hover:bg-[#1E1919] hover:text-[#F5F0EE]"
+            }`}
+          >
+            {showEdgeLabels ? (
+              <Eye className="w-3.5 h-3.5" strokeWidth={1.75} />
+            ) : (
+              <EyeOff className="w-3.5 h-3.5" strokeWidth={1.75} />
+            )}
+            Label Bobot
+          </button>
+        </div>
+
+        {/* State-Space Limit Warning Banner */}
+        {limitWarning && (
+          <div
+            role="alert"
+            className="absolute bottom-3.5 left-3.5 z-[1000] max-w-md px-3.5 py-2.5 rounded-[4px] bg-[#2D1415] border border-[#7F1D1D] text-[#FCA5A5] shadow-md flex items-start gap-2.5"
+          >
+            <AlertTriangle
+              className="w-4 h-4 shrink-0 mt-0.5"
+              strokeWidth={1.75}
+            />
+            <div className="text-xs leading-relaxed flex-1">
+              <strong className="font-bold block text-[#FECACA]">
+                Batas Maksimal 9 Lokasi Tujuan
+              </strong>
+              <span>{limitWarning}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onDismissLimitWarning}
+              aria-label="Tutup peringatan"
+              className="p-0.5 rounded hover:bg-[#7F1D1D]/40 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
+
+        {/* Expandable Step Detail Popover (anchored above bottom departure board) */}
+        {ucsResult?.success && activeFrame && showStepDetails && (
+          <div
+            aria-label="Detail Langkah Priority Queue"
+            className="absolute bottom-3 left-3.5 z-[1000] w-[380px] bg-[#141111] border border-[#332B2B] rounded-[4px] shadow-xl overflow-hidden"
+          >
+            <div className="px-3 py-2 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`px-1.5 py-0.5 rounded-[2px] text-[10px] font-bold shrink-0 ${
+                    activeFrame.isGoal
+                      ? "bg-[#DC2626] text-[#FAF8F6]"
+                      : "bg-[#282222] text-[#F5F0EE]"
+                  }`}
+                >
+                  {activeFrame.isGoal ? "Goal" : "Pop"}
+                </span>
+                <span className="text-xs font-bold text-[#F5F0EE] truncate">
+                  {activeFrame.nodeName}
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="font-mono text-[11px] font-bold text-[#F87171] tabular-nums">
+                  C {activeFrame.cumulativeCost.toFixed(4)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setShowStepDetails(false)}
+                  aria-label="Tutup detail langkah"
+                  className="p-0.5 rounded text-[#B3A6A2] hover:text-[#F5F0EE] hover:bg-[#332B2B] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+            </div>
+
+            <div className="max-h-[240px] overflow-y-auto divide-y divide-[#332B2B] text-xs">
+              {/* Popped State */}
+              <div className="px-3 py-2 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-[#B3A6A2]">
+                  {activeFrame.isGoal
+                    ? "Semua titik tujuan sudah dikunjungi."
+                    : "State berbiaya terkecil yang diambil dari Min-Heap."}
+                </span>
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#1E1919] border border-[#332B2B] text-[#F5F0EE] shrink-0">
+                  {activeFrame.bitmaskBinary}
+                </span>
+              </div>
+
+              {/* Neighbor Evaluation */}
+              {!activeFrame.isGoal && (
+                <div className="px-3 py-2">
+                  <div className="text-[11px] font-bold text-[#F5F0EE] mb-1.5">
+                    Evaluasi Tetangga ({activeFrame.evaluatedNeighbors.length})
+                  </div>
+                  <div className="space-y-1">
+                    {activeFrame.evaluatedNeighbors.map((nb) => {
+                      const badge =
+                        nb.action === "push"
+                          ? {
+                              text: "Push Open",
+                              cls: "bg-[#2D1415] text-[#FCA5A5]",
+                            }
+                          : nb.action === "skip-closed"
+                            ? {
+                                text: "Closed",
+                                cls: "bg-[#1E1919] text-[#B3A6A2]",
+                              }
+                            : {
+                                text: "Lebih mahal",
+                                cls: "bg-[#1E1919] text-[#B3A6A2]",
+                              };
+                      return (
+                        <div
+                          key={`${nb.edgeId}-${nb.toNodeId}`}
+                          className="flex items-center justify-between gap-2 text-[11px]"
+                        >
+                          <span className="text-[#F5F0EE] truncate">
+                            → {nb.toNodeName}
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] tabular-nums">
+                            <span className="text-[#B3A6A2]">
+                              +{nb.stepCost.toFixed(2)} ={" "}
+                              {nb.nextCost.toFixed(2)}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded-[2px] font-sans font-semibold ${badge.cls}`}
+                            >
+                              {badge.text}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Top Priority Queue Preview */}
+              {activeFrame.topOpenQueue.length > 0 && !activeFrame.isGoal && (
+                <div className="px-3 py-2 bg-[#1E1919]/70">
+                  <div className="text-[11px] font-bold text-[#F5F0EE] mb-1.5">
+                    Puncak Min-Heap Berikutnya
+                  </div>
+                  <div className="space-y-1 font-mono text-[10px] tabular-nums">
+                    {activeFrame.topOpenQueue.map((item, idx) => (
+                      <div
+                        key={`${item.nodeId}-${item.bitmaskBinary}-${idx}`}
+                        className={`flex items-center justify-between gap-2 px-2 py-1 rounded-[2px] ${
+                          idx === 0
+                            ? "bg-[#2D1415]/70 border border-[#7F1D1D] text-[#F5F0EE] font-semibold"
+                            : "text-[#B3A6A2]"
+                        }`}
+                      >
+                        <span className="font-sans truncate">
+                          #{idx + 1} {item.nodeName}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-[#B3A6A2]">
+                            {item.bitmaskBinary}
+                          </span>
+                          <span
+                            className={
+                              idx === 0 ? "text-[#FCA5A5]" : "text-[#F5F0EE]"
+                            }
+                          >
+                            {item.cost.toFixed(3)}
+                          </span>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Floating Inline Form: Tambah Lokasi */}
+        {activePendingStopCoord && (
+          <form
+            onSubmit={handleSubmitNewStop}
+            className="absolute top-14 right-3.5 z-[1000] w-72 bg-[#141111] border border-[#332B2B] rounded-[4px] shadow-xl overflow-hidden"
+          >
+            <div className="px-3.5 py-2.5 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between">
+              <h3 className="text-xs font-bold text-[#F5F0EE]">
+                Tambah Lokasi Pengantaran
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPendingStopCoord(null)}
+                aria-label="Batal tambah lokasi"
+                className="p-0.5 rounded text-[#B3A6A2] hover:text-[#F5F0EE] hover:bg-[#332B2B] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+            </div>
+            <div className="p-3.5 space-y-3">
+              <div className="font-mono text-[11px] text-[#B3A6A2] tabular-nums">
+                {activePendingStopCoord.lat.toFixed(4)},{" "}
+                {activePendingStopCoord.lng.toFixed(4)}
+              </div>
+              <div>
+                <label
+                  htmlFor="input-stop-name"
+                  className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+                >
+                  Nama Lokasi
+                </label>
+                <input
+                  id="input-stop-name"
+                  type="text"
+                  required
+                  autoFocus
+                  value={newStopName}
+                  onChange={(e) => setNewStopName(e.target.value)}
+                  placeholder="Contoh: Pasar Rau Serang"
+                  className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] text-xs text-[#F5F0EE] bg-[#1E1919] placeholder:text-[#8C7E7A]"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="input-stop-packages"
+                  className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+                >
+                  Jumlah Paket
+                </label>
+                <input
+                  id="input-stop-packages"
+                  type="number"
+                  min="1"
+                  max="100"
+                  required
+                  value={newStopPackages}
+                  onChange={(e) => setNewStopPackages(e.target.value)}
+                  className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919]"
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPendingStopCoord(null)}
+                  className="h-8 px-3 rounded-[3px] border border-[#332B2B] bg-[#1E1919] hover:bg-[#282222] text-xs font-medium text-[#B3A6A2] hover:text-[#F5F0EE] cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  className="h-8 px-3 rounded-[3px] bg-[#991B1B] hover:bg-[#7F1D1D] text-[#FAF8F6] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Check className="w-3.5 h-3.5" strokeWidth={2} />
+                  Simpan
+                </button>
+              </div>
+            </div>
+          </form>
+        )}
+
+        {/* Floating Inline Inspector: Edit Bobot Edge */}
+        {selectedEdge && !activePendingStopCoord && (
+          <EdgeEditorPanel
+            key={selectedEdge.id}
+            edge={selectedEdge}
+            fromNode={nodeMap.get(selectedEdge.from)}
+            toNode={nodeMap.get(selectedEdge.to)}
+            onSave={(updates, shouldClose = true) => {
+              onUpdateEdge(selectedEdge.id, updates);
+              if (shouldClose) {
+                onSelectEdge(null);
+              }
+            }}
+            onDelete={() => onDeleteEdge(selectedEdge.id)}
+            onClose={() => onSelectEdge(null)}
+          />
+        )}
+
+        {/* Floating Inline Inspector: Edit / Hapus Node */}
+        {selectedNode && !selectedEdge && !activePendingStopCoord && (
+          <NodeEditorPanel
+            key={selectedNode.id}
+            node={selectedNode}
+            onSave={(updates) => {
+              onUpdateNode(selectedNode.id, updates);
+              setSelectedNodeId(null);
+            }}
+            onDelete={() => {
+              onDeleteNode(selectedNode.id);
+              setSelectedNodeId(null);
+            }}
+            onClose={() => setSelectedNodeId(null)}
+          />
+        )}
+      </div>
+
+      {/* Bottom Dark Station Departure Board Strip (Legend / Live Playback) */}
+      <div
+        aria-label="Papan Status dan Kontrol Langkah UCS"
+        className="h-11 shrink-0 bg-[#0E0C0C] text-[#F5F0EE] border-t border-[#2E2726] px-3.5 flex items-center justify-between gap-3 select-none z-[1001]"
+      >
+        {ucsResult?.success && activeFrame ? (
+          <>
+            {/* Transport Controls */}
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={onStepPrev}
+                disabled={frameIndex <= 0}
+                title="Langkah sebelumnya (←)"
+                className="w-7 h-7 rounded-[3px] bg-[#262020] hover:bg-[#3A3232] disabled:opacity-35 disabled:pointer-events-none text-[#FAF8F6] flex items-center justify-center cursor-pointer"
+              >
+                <StepBack className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                onClick={onTogglePlayPause}
+                title={
+                  isAnimating
+                    ? "Jeda simulasi (Spasi)"
+                    : "Putar simulasi (Spasi)"
+                }
+                className="w-7 h-7 rounded-[3px] bg-[#DC2626] hover:bg-[#B91C1C] text-[#FAF8F6] flex items-center justify-center cursor-pointer"
+              >
+                {isAnimating ? (
+                  <Pause className="w-3.5 h-3.5" strokeWidth={2} />
+                ) : (
+                  <Play
+                    className="w-3.5 h-3.5 fill-current"
+                    strokeWidth={1.75}
+                  />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={onStepNext}
+                disabled={frameIndex >= totalFrames - 1}
+                title="Langkah berikutnya (→)"
+                className="w-7 h-7 rounded-[3px] bg-[#262020] hover:bg-[#3A3232] disabled:opacity-35 disabled:pointer-events-none text-[#FAF8F6] flex items-center justify-center cursor-pointer"
+              >
+                <StepForward className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+              <button
+                type="button"
+                onClick={onReplayAnimation}
+                title="Ulangi dari iterasi #1"
+                className="w-7 h-7 rounded-[3px] bg-[#262020] hover:bg-[#3A3232] text-[#FAF8F6] flex items-center justify-center cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
+              </button>
+              {isExploringPlayback && (
+                <button
+                  type="button"
+                  onClick={onSkipAnimation}
+                  title="Lompat ke rute final"
+                  className="w-7 h-7 rounded-[3px] bg-[#262020] hover:bg-[#3A3232] text-[#FAF8F6] flex items-center justify-center cursor-pointer"
+                >
+                  <SkipForward className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+              )}
+            </div>
+
+            {/* Live Iteration Telemetry & Scrubber */}
+            <div className="flex-1 min-w-0 flex items-center gap-3">
+              <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums shrink-0">
+                <span
+                  className={`px-1.5 py-0.5 rounded-[2px] font-sans text-[10px] font-bold ${
+                    activeFrame.isGoal
+                      ? "bg-[#DC2626] text-[#FAF8F6]"
+                      : "bg-[#3A3232] text-[#FAF8F6]"
+                  }`}
+                >
+                  {activeFrame.isGoal ? "Goal" : "Pop"}
+                </span>
+                <span className="font-semibold text-[#FAF8F6]">
+                  #{activeFrame.iteration}/{ucsResult.metrics.expandedNodes}
+                </span>
+                <span className="hidden lg:inline text-[#CFC3BE] font-sans truncate max-w-[140px]">
+                  {activeFrame.nodeName}
+                </span>
+              </div>
+
+              {totalFrames > 1 && (
+                <input
+                  type="range"
+                  min={0}
+                  max={totalFrames - 1}
+                  value={frameIndex}
+                  onChange={(e) => onScrubFrame(parseInt(e.target.value, 10))}
+                  aria-label="Geser posisi iterasi algoritma UCS"
+                  className="board-scrubber flex-1 min-w-[72px]"
+                />
+              )}
+
+              <span className="hidden xl:inline font-mono text-[11px] text-[#CFC3BE] tabular-nums shrink-0">
+                Open {activeFrame.openCount} · Closed {activeFrame.closedCount}
+              </span>
+            </div>
+
+            {/* Speed & Detail Toggle */}
+            <div className="flex items-center gap-1.5 shrink-0">
+              <div className="flex items-center rounded-[3px] border border-[#3A3232] overflow-hidden font-mono text-[10px]">
+                {[
+                  { id: "slow", label: "0.5×" },
+                  { id: "normal", label: "1×" },
+                  { id: "fast", label: "2×" },
+                ].map((sp) => (
+                  <button
+                    key={sp.id}
+                    type="button"
+                    onClick={() => onChangePlaybackSpeed(sp.id)}
+                    className={`px-1.5 py-1 cursor-pointer transition-colors ${
+                      playbackSpeed === sp.id
+                        ? "bg-[#991B1B] text-[#FAF8F6] font-semibold"
+                        : "bg-[#262020] text-[#CFC3BE] hover:text-[#FAF8F6]"
+                    }`}
+                  >
+                    {sp.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowStepDetails((prev) => !prev)}
+                aria-expanded={showStepDetails}
+                className={`h-7 px-2 rounded-[3px] border text-[11px] font-medium inline-flex items-center gap-1 cursor-pointer transition-colors ${
+                  showStepDetails
+                    ? "bg-[#FAF8F6] border-[#FAF8F6] text-[#181414]"
+                    : "bg-[#262020] border-[#3A3232] text-[#FAF8F6] hover:bg-[#3A3232]"
+                }`}
+              >
+                Detail
+                {showStepDetails ? (
+                  <ChevronDown className="w-3 h-3" strokeWidth={1.75} />
+                ) : (
+                  <ChevronUp className="w-3 h-3" strokeWidth={1.75} />
+                )}
+              </button>
+            </div>
+          </>
+        ) : (
+          <>
+            {/* Legend */}
+            <div
+              aria-label="Legenda Peta"
+              className="flex items-center gap-4 text-[11px] text-[#FAF8F6] shrink-0"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-[2px] bg-[#181414] border border-[#FAF8F6]" />
+                Depot
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#991B1B] border border-[#FAF8F6]/70" />
+                Lokasi
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-4 border-t-[2.5px] border-dashed border-[#6096C8]" />
+                Edge
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-4 border-t-[3px] border-[#DC2626]" />
+                Rute Optimal
+              </span>
+            </div>
+
+            {/* Live Status Notice */}
+            {statusNotice && (
+              <p
+                role="status"
+                className="text-[11px] text-[#CFC3BE] truncate text-right min-w-0"
+              >
+                {statusNotice}
+              </p>
+            )}
+          </>
+        )}
+      </div>
+    </main>
+  );
+}
+
+function EdgeEditorPanel({
+  edge,
+  fromNode,
+  toNode,
+  onSave,
+  onDelete,
+  onClose,
+}) {
+  const [distanceInput, setDistanceInput] = useState(String(edge.distanceKm));
+  const [durationInput, setDurationInput] = useState(String(edge.durationMin));
+  const [isDirty, setIsDirty] = useState(false);
+
+  useEffect(() => {
+    if (!isDirty) {
+      setDistanceInput(String(edge.distanceKm));
+      setDurationInput(String(edge.durationMin));
+    }
+  }, [edge.distanceKm, edge.durationMin, isDirty]);
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const parsedDist = parseFloat(String(distanceInput).replace(",", "."));
+    const parsedDur = parseFloat(String(durationInput).replace(",", "."));
+    const dist = Math.max(
+      0.1,
+      Number.isFinite(parsedDist) ? Number(parsedDist.toFixed(2)) : 0.1,
+    );
+    const dur = Math.max(
+      0.5,
+      Number.isFinite(parsedDur) ? Number(parsedDur.toFixed(1)) : 1,
+    );
+    onSave({ distanceKm: dist, durationMin: dur, isManual: true }, true);
+  };
+
+  const handleRecalculate = () => {
+    if (!fromNode || !toNode) return;
+    const distanceKm = Math.max(
+      0.1,
+      haversineDistanceKm(fromNode.lat, fromNode.lng, toNode.lat, toNode.lng),
+    );
+    const durationMin = estimateDurationMin(distanceKm);
+    setDistanceInput(String(distanceKm));
+    setDurationInput(String(durationMin));
+    setIsDirty(false);
+    onSave({ distanceKm, durationMin, isManual: false }, false);
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="absolute top-14 right-3.5 z-[1000] w-72 bg-[#141111] border border-[#332B2B] rounded-[4px] shadow-xl overflow-hidden"
+    >
+      <div className="px-3.5 py-2.5 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between">
+        <h3 className="text-xs font-bold text-[#F5F0EE]">Edit Bobot Edge</h3>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Tutup editor edge"
+          className="p-0.5 rounded text-[#B3A6A2] hover:text-[#F5F0EE] hover:bg-[#332B2B] cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+        </button>
+      </div>
+      <div className="p-3.5 space-y-3">
+        <div className="px-2.5 py-1.5 rounded-[3px] bg-[#1E1919] border border-[#332B2B] text-xs text-[#F5F0EE] font-medium leading-snug">
+          {fromNode?.name ?? edge.from}
+          <span className="mx-1.5 text-[#8C7E7A]">↔</span>
+          {toNode?.name ?? edge.to}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5">
+          <div>
+            <label
+              htmlFor="input-edge-dist"
+              className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+            >
+              Jarak (km)
+            </label>
+            <input
+              id="input-edge-dist"
+              type="number"
+              step="any"
+              min="0.1"
+              required
+              value={distanceInput}
+              onChange={(e) => {
+                setIsDirty(true);
+                setDistanceInput(e.target.value);
+              }}
+              className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919]"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor="input-edge-dur"
+              className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+            >
+              Waktu (menit)
+            </label>
+            <input
+              id="input-edge-dur"
+              type="number"
+              step="any"
+              min="0.5"
+              required
+              value={durationInput}
+              onChange={(e) => {
+                setIsDirty(true);
+                setDurationInput(e.target.value);
+              }}
+              className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919]"
+            />
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleRecalculate}
+          className="w-full h-7 px-2.5 rounded-[3px] border border-[#332B2B] bg-[#1E1919] hover:bg-[#282222] text-[11px] font-medium text-[#F5F0EE] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+        >
+          <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
+          Hitung Ulang Haversine (35 km/jam)
+        </button>
+
+        <div className="flex items-center justify-between pt-1.5 border-t border-[#332B2B]">
+          <button
+            type="button"
+            onClick={onDelete}
+            className="h-8 px-2.5 rounded-[3px] text-xs font-medium text-[#FCA5A5] hover:bg-[#2D1415] inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Hapus
+          </button>
+          <button
+            type="submit"
+            className="h-8 px-3 rounded-[3px] bg-[#991B1B] hover:bg-[#7F1D1D] text-[#FAF8F6] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" strokeWidth={2} />
+            Simpan
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
+
+function NodeEditorPanel({ node, onSave, onDelete, onClose }) {
+  const [nameInput, setNameInput] = useState(node.name);
+  const [packagesInput, setPackagesInput] = useState(
+    String(node.packages ?? 0),
+  );
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const trimmedName = nameInput.trim() || node.name;
+    const packages =
+      node.type === "depot" ? 0 : Math.max(1, parseInt(packagesInput, 10) || 1);
+    onSave({ name: trimmedName, packages });
+  };
+
+  return (
+    <form
+      onSubmit={handleSubmit}
+      className="absolute top-14 right-3.5 z-[1000] w-72 bg-[#141111] border border-[#332B2B] rounded-[4px] shadow-xl overflow-hidden"
+    >
+      <div className="px-3.5 py-2.5 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between">
+        <h3 className="text-xs font-bold text-[#F5F0EE]">
+          {node.type === "depot" ? "Detail Depot" : "Detail Lokasi"}
+        </h3>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Tutup detail node"
+          className="p-0.5 rounded text-[#B3A6A2] hover:text-[#F5F0EE] hover:bg-[#332B2B] cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+        </button>
+      </div>
+      <div className="p-3.5 space-y-3">
+        <div className="font-mono text-[11px] text-[#B3A6A2] tabular-nums">
+          {node.lat.toFixed(4)}, {node.lng.toFixed(4)}
+        </div>
+        <div>
+          <label
+            htmlFor="edit-node-name"
+            className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+          >
+            Nama Titik
+          </label>
+          <input
+            id="edit-node-name"
+            type="text"
+            required
+            value={nameInput}
+            onChange={(e) => setNameInput(e.target.value)}
+            className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] text-xs text-[#F5F0EE] bg-[#1E1919]"
+          />
+        </div>
+        {node.type === "stop" && (
+          <div>
+            <label
+              htmlFor="edit-node-pkg"
+              className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+            >
+              Jumlah Paket
+            </label>
+            <input
+              id="edit-node-pkg"
+              type="number"
+              min="1"
+              max="100"
+              required
+              value={packagesInput}
+              onChange={(e) => setPackagesInput(e.target.value)}
+              className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919]"
+            />
+          </div>
+        )}
+        <div className="flex items-center justify-between pt-1.5 border-t border-[#332B2B]">
+          <button
+            type="button"
+            onClick={onDelete}
+            className="h-8 px-2.5 rounded-[3px] text-xs font-medium text-[#FCA5A5] hover:bg-[#2D1415] inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Trash2 className="w-3.5 h-3.5" strokeWidth={1.75} />
+            Hapus
+          </button>
+          <button
+            type="submit"
+            className="h-8 px-3 rounded-[3px] bg-[#991B1B] hover:bg-[#7F1D1D] text-[#FAF8F6] text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Check className="w-3.5 h-3.5" strokeWidth={2} />
+            Perbarui
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+}
