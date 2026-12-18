@@ -11,8 +11,6 @@ import {
 import { fetchRoadSegment } from "./utils/roadRouting";
 import { runShortestPathUCS } from "./algorithms/ucsAlgorithm";
 
-const DEFAULT_WEIGHTS = { w1: 0.6, w2: 0.4 };
-
 export default function App() {
   const [nodes, setNodes] = useState(() =>
     PRESETS.small.nodes.map((n) => ({ ...n })),
@@ -30,7 +28,7 @@ export default function App() {
 
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [activeTab, setActiveTab] = useState("summary");
-  const [weights, setWeights] = useState(DEFAULT_WEIGHTS);
+  const [costMetric, setCostMetric] = useState("distance");
   const [startNodeId, setStartNodeId] = useState(PRESETS.small.defaultStartId);
   const [endNodeId, setEndNodeId] = useState(PRESETS.small.defaultEndId);
 
@@ -148,14 +146,13 @@ export default function App() {
     }
   };
 
-  const handleWeightChange = (key, value) => {
-    setWeights((prev) => ({ ...prev, [key]: value }));
-    markRouteStale();
-  };
-
-  const handleResetWeights = () => {
-    setWeights(DEFAULT_WEIGHTS);
-    markRouteStale();
+  const handleCostMetricChange = (nextMetric) => {
+    setCostMetric(nextMetric);
+    if (ucsResult?.success && ucsResult.costMetric !== nextMetric) {
+      markRouteStale();
+    } else if (ucsResult && !ucsResult.success) {
+      setUcsResult(null);
+    }
   };
 
   const handleStartNodeChange = (nextId) => {
@@ -421,7 +418,7 @@ export default function App() {
     const result = runShortestPathUCS({
       nodes,
       edges,
-      weights,
+      costMetric,
       startNodeId,
       endNodeId,
     });
@@ -454,11 +451,13 @@ export default function App() {
       {
         id: `run-${Date.now()}`,
         scenarioName: `${result.startState.nodeName} → ${result.endState.nodeName}`,
+        costMetric: result.costMetric,
         nodeCount: result.metrics.nodeCount,
         expandedNodes: result.metrics.expandedNodes,
         maxQueueSize: result.metrics.maxQueueSize,
         executionTimeMs: result.metrics.executionTimeMs,
         totalDistanceKm: result.route.totalDistanceKm,
+        totalDurationMin: result.route.totalDurationMin,
         totalCost: result.route.totalCost,
       },
       ...prev,
@@ -576,9 +575,8 @@ export default function App() {
         {inspectorOpen && (
           <RightInspector
             nodes={nodes}
-            weights={weights}
-            onWeightChange={handleWeightChange}
-            onResetWeights={handleResetWeights}
+            costMetric={costMetric}
+            onCostMetricChange={handleCostMetricChange}
             startNodeId={startNodeId}
             endNodeId={endNodeId}
             onStartNodeChange={handleStartNodeChange}
