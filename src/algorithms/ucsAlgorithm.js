@@ -1,81 +1,38 @@
 import { MinHeap } from "./minHeap.js";
 
-export const MAX_UCS_STOPS = 9;
-const INITIAL_TRACE_LIMIT = 20;
+const INITIAL_TRACE_LIMIT = 50;
 
 /**
- * Menghitung nilai maksimum untuk normalisasi parameter Composite Cost Function.
+ * Menghitung nilai maksimum untuk normalisasi parameter Composite Cost Function
+ * pada studi kasus pencarian jalur terdekat (Jarak + Waktu Tempuh).
  */
-export function computeNormalization(nodes, edges) {
+export function computeNormalization(edges) {
   let maxDistanceKm = 1;
   let maxDurationMin = 1;
-  let maxPackages = 1;
-  let totalPackages = 0;
 
   for (const edge of edges) {
     if (edge.distanceKm > maxDistanceKm) maxDistanceKm = edge.distanceKm;
     if (edge.durationMin > maxDurationMin) maxDurationMin = edge.durationMin;
   }
 
-  for (const node of nodes) {
-    if (node.type === "stop") {
-      const pkg = Math.max(0, node.packages ?? 0);
-      totalPackages += pkg;
-      if (pkg > maxPackages) {
-        maxPackages = pkg;
-      }
-    }
-  }
-
   return {
     maxDistanceKm,
     maxDurationMin,
-    maxPackages,
-    totalPackages: Math.max(1, totalPackages),
   };
 }
 
 /**
- * Menghitung Composite Cost non-negatif untuk transisi edge (u -> v):
- * Cost(u, v) = (w1 * normJarak) + (w2 * normWaktu) + (w3 * rasioMuatan * normJarak)
- *
- * rasioMuatan = remainingPackages / totalPackages (proporsi paket yang masih
- * dibawa kendaraan saat melintasi edge u -> v). Semakin banyak paket diantar lebih awal,
- * semakin ringan beban muatan pada sisa perjalanan sehingga w3 aktif memengaruhi urutan rute.
+ * Menghitung Composite Cost non-negatif untuk edge (u -> v):
+ * Cost(u, v) = (w1 * normJarak) + (w2 * normWaktu)
  */
-export function computeTransitionCost(
-  edge,
-  remainingPackages,
-  normalization,
-  weights,
-) {
+export function computeEdgeCost(edge, normalization, weights) {
   const normJarak = Math.max(0, edge.distanceKm) / normalization.maxDistanceKm;
   const normWaktu = Math.max(0, edge.durationMin) / normalization.maxDurationMin;
-  const rasioMuatan =
-    normalization.totalPackages > 0
-      ? Math.max(0, remainingPackages) / normalization.totalPackages
-      : 0;
-  const faktorPaket = rasioMuatan * normJarak;
 
   const w1 = Math.max(0, weights.w1 ?? 0);
   const w2 = Math.max(0, weights.w2 ?? 0);
-  const w3 = Math.max(0, weights.w3 ?? 0);
 
-  return w1 * normJarak + w2 * normWaktu + w3 * faktorPaket;
-}
-
-/**
- * Goal Test State-Space UCS.
- * - Rute terbuka  : seluruh bit lokasi pengantaran bernilai 1.
- * - Rute tertutup : seluruh bit bernilai 1 DAN kurir sudah kembali ke Depot.
- */
-function isGoalState(state, goalMask, depotId, returnToDepot) {
-  if (state.mask !== goalMask) return false;
-  return returnToDepot ? state.nodeId === depotId : true;
-}
-
-function formatBitmask(mask, stopCount) {
-  return mask.toString(2).padStart(Math.max(1, stopCount), "0");
+  return w1 * normJarak + w2 * normWaktu;
 }
 
 /**
@@ -83,60 +40,21 @@ function formatBitmask(mask, stopCount) {
  * setelah timer utama selesai agar `executionTimeMs` tidak terdistorsi.
  */
 function buildStepByStepFrames({
-  depot,
-  stops,
+  startNode,
+  endNode,
   nodeMap,
-  stopBitIndex,
-  goalMask,
   adjacency,
   normalization,
   weights,
-  totalExpanded,
-  returnToDepot,
 }) {
-  const MAX_FRAMES = 110;
-  const HEAD_EXACT = 25;
-  const TAIL_EXACT = 3;
-
-  // Tentukan indeks iterasi (1-based) mana saja yang direkam
-  const capturedIterations = new Set();
-  if (totalExpanded <= MAX_FRAMES) {
-    for (let i = 1; i <= totalExpanded; i += 1) capturedIterations.add(i);
-  } else {
-    for (let i = 1; i <= Math.min(HEAD_EXACT, totalExpanded); i += 1) {
-      capturedIterations.add(i);
-    }
-    const tailStart = Math.max(HEAD_EXACT + 1, totalExpanded - TAIL_EXACT + 1);
-    for (let i = tailStart; i <= totalExpanded; i += 1) {
-      capturedIterations.add(i);
-    }
-    const middleSlots = MAX_FRAMES - capturedIterations.size;
-    if (middleSlots > 0 && tailStart > HEAD_EXACT + 1) {
-      const span = tailStart - (HEAD_EXACT + 1);
-      const step = span / middleSlots;
-      for (let i = 0; i < middleSlots; i += 1) {
-        capturedIterations.add(Math.floor(HEAD_EXACT + 1 + i * step));
-      }
-    }
-  }
-
   const openQueue = new MinHeap((a, b) => a.cost - b.cost);
   const closedSet = new Set();
-  const bestCostByState = new Map();
-  const startStateKey = `${depot.id}|0`;
-  bestCostByState.set(startStateKey, 0);
+  const bestCostByNode = new Map();
 
-  const totalPackages = stops.reduce(
-    (sum, s) => sum + Math.max(0, s.packages ?? 0),
-    0,
-  );
-
+  bestCostByNode.set(startNode.id, 0);
   openQueue.push({
-    nodeId: depot.id,
-    mask: 0,
-    remainingPackages: totalPackages,
+    nodeId: startNode.id,
     cost: 0,
-    stateKey: startStateKey,
     parent: null,
   });
 
@@ -145,137 +63,100 @@ function buildStepByStepFrames({
 
   while (!openQueue.isEmpty()) {
     const current = openQueue.pop();
-    if (closedSet.has(current.stateKey)) continue;
+    if (closedSet.has(current.nodeId)) continue;
 
-    closedSet.add(current.stateKey);
+    closedSet.add(current.nodeId);
     iteration += 1;
 
-    const isGoal = isGoalState(current, goalMask, depot.id, returnToDepot);
-    const shouldRecord = capturedIterations.has(iteration) || isGoal;
-    const evaluatedNeighbors = shouldRecord ? [] : null;
+    const isGoal = current.nodeId === endNode.id;
+    const evaluatedNeighbors = [];
 
     if (!isGoal) {
       const neighbors = adjacency.get(current.nodeId) ?? [];
       for (const { to, edge } of neighbors) {
         const targetNode = nodeMap.get(to);
-        let nextMask = current.mask;
-        let nextRemainingPackages = current.remainingPackages;
-
-        if (stopBitIndex.has(to)) {
-          const bit = 1 << stopBitIndex.get(to);
-          if ((current.mask & bit) === 0) {
-            nextMask = current.mask | bit;
-            nextRemainingPackages = Math.max(
-              0,
-              current.remainingPackages - Math.max(0, targetNode?.packages ?? 0),
-            );
-          }
-        }
-
-        const nextStateKey = `${to}|${nextMask}`;
-        const stepCost = computeTransitionCost(
-          edge,
-          current.remainingPackages,
-          normalization,
-          weights,
-        );
+        const stepCost = computeEdgeCost(edge, normalization, weights);
         const nextCost = current.cost + stepCost;
 
-        if (closedSet.has(nextStateKey)) {
-          if (shouldRecord) {
-            evaluatedNeighbors.push({
-              edgeId: edge.id,
-              toNodeId: to,
-              toNodeName: targetNode?.name ?? to,
-              stepCost: Number(stepCost.toFixed(3)),
-              nextCost: Number(nextCost.toFixed(3)),
-              nextBitmaskBinary: formatBitmask(nextMask, stops.length),
-              action: "skip-closed",
-            });
-          }
-          continue;
-        }
-
-        const knownBest = bestCostByState.get(nextStateKey);
-        if (knownBest !== undefined && nextCost >= knownBest) {
-          if (shouldRecord) {
-            evaluatedNeighbors.push({
-              edgeId: edge.id,
-              toNodeId: to,
-              toNodeName: targetNode?.name ?? to,
-              stepCost: Number(stepCost.toFixed(3)),
-              nextCost: Number(nextCost.toFixed(3)),
-              nextBitmaskBinary: formatBitmask(nextMask, stops.length),
-              action: "skip-worse",
-            });
-          }
-          continue;
-        }
-
-        bestCostByState.set(nextStateKey, nextCost);
-        openQueue.push({
-          nodeId: to,
-          mask: nextMask,
-          remainingPackages: nextRemainingPackages,
-          cost: nextCost,
-          stateKey: nextStateKey,
-          parent: current,
-        });
-
-        if (shouldRecord) {
+        if (closedSet.has(to)) {
           evaluatedNeighbors.push({
             edgeId: edge.id,
             toNodeId: to,
             toNodeName: targetNode?.name ?? to,
             stepCost: Number(stepCost.toFixed(3)),
             nextCost: Number(nextCost.toFixed(3)),
-            nextBitmaskBinary: formatBitmask(nextMask, stops.length),
-            action: "push",
+            action: "skip-closed",
           });
+          continue;
         }
+
+        const knownBest = bestCostByNode.get(to);
+        if (knownBest !== undefined && nextCost >= knownBest) {
+          evaluatedNeighbors.push({
+            edgeId: edge.id,
+            toNodeId: to,
+            toNodeName: targetNode?.name ?? to,
+            stepCost: Number(stepCost.toFixed(3)),
+            nextCost: Number(nextCost.toFixed(3)),
+            action: "skip-worse",
+          });
+          continue;
+        }
+
+        bestCostByNode.set(to, nextCost);
+        openQueue.push({
+          nodeId: to,
+          cost: nextCost,
+          parent: current,
+        });
+
+        evaluatedNeighbors.push({
+          edgeId: edge.id,
+          toNodeId: to,
+          toNodeName: targetNode?.name ?? to,
+          stepCost: Number(stepCost.toFixed(3)),
+          nextCost: Number(nextCost.toFixed(3)),
+          action: "push",
+        });
       }
     }
 
-    if (shouldRecord) {
-      const chain = [];
-      let ptr = current;
-      while (ptr) {
-        chain.push(ptr.nodeId);
-        ptr = ptr.parent;
-      }
-      chain.reverse();
-
-      // Ambil top-4 kandidat aktif di Priority Queue (tanpa memutasi heap)
-      const activeCandidates = [];
-      const seenQueueKeys = new Set();
-      for (const item of openQueue._heap) {
-        if (closedSet.has(item.stateKey) || seenQueueKeys.has(item.stateKey)) continue;
-        seenQueueKeys.add(item.stateKey);
-        activeCandidates.push(item);
-      }
-      activeCandidates.sort((a, b) => a.cost - b.cost);
-      const topOpenQueue = activeCandidates.slice(0, 4).map((item) => ({
-        nodeId: item.nodeId,
-        nodeName: nodeMap.get(item.nodeId)?.name ?? item.nodeId,
-        bitmaskBinary: formatBitmask(item.mask, stops.length),
-        cost: Number(item.cost.toFixed(4)),
-      }));
-
-      const currentNode = nodeMap.get(current.nodeId);
-      frames.push({
-        iteration,
-        nodeId: current.nodeId,
-        nodeName: currentNode?.name ?? current.nodeId,
-        bitmaskBinary: formatBitmask(current.mask, stops.length),
-        cumulativeCost: Number(current.cost.toFixed(4)),
-        pathNodeIds: chain,
-        evaluatedNeighbors: evaluatedNeighbors ?? [],
-        topOpenQueue,
-        closedCount: closedSet.size,
-        openCount: activeCandidates.length,
-        isGoal,
-      });
+    const chain = [];
+    let ptr = current;
+    while (ptr) {
+      chain.push(ptr.nodeId);
+      ptr = ptr.parent;
     }
+    chain.reverse();
+
+    // Ambil top-4 kandidat aktif di Priority Queue (tanpa memutasi heap)
+    const activeCandidates = [];
+    const seenQueueIds = new Set();
+    for (const item of openQueue._heap) {
+      if (closedSet.has(item.nodeId) || seenQueueIds.has(item.nodeId)) continue;
+      seenQueueIds.add(item.nodeId);
+      activeCandidates.push(item);
+    }
+    activeCandidates.sort((a, b) => a.cost - b.cost);
+    const topOpenQueue = activeCandidates.slice(0, 4).map((item) => ({
+      nodeId: item.nodeId,
+      nodeName: nodeMap.get(item.nodeId)?.name ?? item.nodeId,
+      cost: Number(item.cost.toFixed(4)),
+    }));
+
+    const currentNode = nodeMap.get(current.nodeId);
+    frames.push({
+      iteration,
+      nodeId: current.nodeId,
+      nodeName: currentNode?.name ?? current.nodeId,
+      cumulativeCost: Number(current.cost.toFixed(4)),
+      pathNodeIds: chain,
+      evaluatedNeighbors,
+      topOpenQueue,
+      closedCount: closedSet.size,
+      openCount: activeCandidates.length,
+      isGoal,
+    });
 
     if (isGoal) break;
   }
@@ -284,59 +165,74 @@ function buildStepByStepFrames({
 }
 
 /**
- * Menjalankan State-Space Uniform Cost Search (UCS) dari 1 Depot
- * untuk mengunjungi seluruh Lokasi Pengantaran dengan biaya kumulatif minimum.
+ * Menjalankan Uniform Cost Search (UCS) untuk Pencarian Jalur Terdekat
+ * dari 1 titik Start State menuju 1 titik Goal/End State.
  *
- * State: (currentNodeId, visitedBitmask)
- * Goal : visitedBitmask === (1 << stopCount) - 1
- *        (+ currentNodeId === depot jika returnToDepot aktif)
+ * State      : currentNodeId
+ * StartState : startNodeId (cost = 0)
+ * GoalTest   : currentNodeId === endNodeId
  */
-export function runStateSpaceUCS({ nodes, edges, weights, returnToDepot = false }) {
-  const depot = nodes.find((n) => n.type === "depot");
-  const stops = nodes.filter((n) => n.type === "stop");
-
-  if (!depot) {
+export function runShortestPathUCS({
+  nodes,
+  edges,
+  weights,
+  startNodeId,
+  endNodeId,
+}) {
+  if (!nodes || nodes.length < 2) {
     return {
       success: false,
-      error: "Titik Depot belum ditempatkan. Tambahkan 1 Depot terlebih dahulu.",
+      error: "Tambahkan minimal 2 titik lokasi pada peta untuk mencari jalur terdekat.",
     };
   }
 
-  if (stops.length === 0) {
+  const startNode = startNodeId
+    ? nodes.find((n) => n.id === startNodeId) ?? null
+    : null;
+  const endNode = endNodeId
+    ? nodes.find((n) => n.id === endNodeId) ?? null
+    : null;
+
+  if (!startNode) {
     return {
       success: false,
-      error: "Belum ada Lokasi Pengantaran. Tambahkan minimal 1 lokasi tujuan.",
+      error: "Titik Start State belum dipilih. Pilih titik awal terlebih dahulu.",
     };
   }
 
-  if (stops.length > MAX_UCS_STOPS) {
+  if (!endNode) {
     return {
       success: false,
-      error: `Batas maksimal ${MAX_UCS_STOPS} lokasi tujuan terlampaui (${stops.length} lokasi). State-Space Explosion O(N · 2^N) akan membebani memori browser.`,
+      error: "Titik Goal State belum dipilih. Pilih titik tujuan terlebih dahulu.",
     };
   }
 
-  const weightSum = (weights.w1 ?? 0) + (weights.w2 ?? 0) + (weights.w3 ?? 0);
+  if (startNode.id === endNode.id) {
+    return {
+      success: false,
+      error: "Titik Start State dan Goal State harus berbeda agar jalur dapat dicari.",
+    };
+  }
+
+  const weightSum = (weights.w1 ?? 0) + (weights.w2 ?? 0);
   if (weightSum <= 0) {
     return {
       success: false,
-      error: "Minimal satu bobot Composite Cost (w1, w2, atau w3) harus lebih besar dari 0.",
+      error: "Minimal satu bobot Composite Cost (w1 atau w2) harus lebih besar dari 0.",
     };
   }
 
-  if (edges.length === 0) {
+  if (!edges || edges.length === 0) {
     return {
       success: false,
-      error: "Graph belum memiliki edge jalur. Hubungkan antar-node terlebih dahulu.",
+      error: "Graph belum memiliki edge jalur. Hubungkan antar-titik terlebih dahulu.",
     };
   }
 
   const startTime = performance.now();
 
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-  const stopBitIndex = new Map(stops.map((stop, idx) => [stop.id, idx]));
-  const goalMask = (1 << stops.length) - 1;
-  const normalization = computeNormalization(nodes, edges);
+  const normalization = computeNormalization(edges);
 
   // Bangun adjacency list tak berarah
   const adjacency = new Map(nodes.map((n) => [n.id, []]));
@@ -349,26 +245,23 @@ export function runStateSpaceUCS({ nodes, edges, weights, returnToDepot = false 
   // Open List (Min-Heap Priority Queue) & Closed List
   const openQueue = new MinHeap((a, b) => a.cost - b.cost);
   const closedSet = new Set();
-  const bestCostByState = new Map();
+  const bestCostByNode = new Map();
 
-  // Simpan parent pointer untuk rekonstruksi rute optimal tanpa duplikasi array di tiap state
-  const totalPackages = stops.reduce(
-    (sum, s) => sum + Math.max(0, s.packages ?? 0),
-    0,
-  );
-  const startStateKey = `${depot.id}|0`;
-  bestCostByState.set(startStateKey, 0);
-
+  bestCostByNode.set(startNode.id, 0);
   openQueue.push({
-    nodeId: depot.id,
-    mask: 0,
-    remainingPackages: totalPackages,
+    nodeId: startNode.id,
     cost: 0,
-    stateKey: startStateKey,
     parent: null,
     viaEdge: null,
     stepCost: 0,
   });
+
+  const startStateMeta = {
+    nodeId: startNode.id,
+    nodeName: startNode.name,
+    cost: 0,
+    label: startNode.name,
+  };
 
   let maxQueueSize = openQueue.size;
   let expandedNodes = 0;
@@ -380,25 +273,29 @@ export function runStateSpaceUCS({ nodes, edges, weights, returnToDepot = false 
     const current = openQueue.pop();
 
     // Lewati entri usang yang sudah pernah diekspansi dengan biaya lebih rendah
-    if (closedSet.has(current.stateKey)) {
+    if (closedSet.has(current.nodeId)) {
       continue;
     }
 
-    closedSet.add(current.stateKey);
+    closedSet.add(current.nodeId);
     expandedNodes += 1;
     iteration += 1;
 
     const currentNode = nodeMap.get(current.nodeId);
-    const isGoal = isGoalState(current, goalMask, depot.id, returnToDepot);
+    const parentNode = current.parent ? nodeMap.get(current.parent.nodeId) : null;
+    const isGoal = current.nodeId === endNode.id;
 
     const logEntry = {
       iteration,
       nodeId: current.nodeId,
       nodeName: currentNode?.name ?? current.nodeId,
-      bitmask: current.mask,
-      bitmaskBinary: formatBitmask(current.mask, stops.length),
+      parentName: parentNode?.name ?? "—",
       cumulativeCost: Number(current.cost.toFixed(4)),
-      status: isGoal ? "Goal Reached" : iteration === 1 ? "Start / Expanded" : "Expanded",
+      status: isGoal
+        ? "Goal Reached"
+        : iteration === 1
+          ? "Start / Expanded"
+          : "Expanded",
     };
 
     if (initialLogs.length < INITIAL_TRACE_LIMIT) {
@@ -413,46 +310,22 @@ export function runStateSpaceUCS({ nodes, edges, weights, returnToDepot = false 
     // Ekspansi seluruh tetangga dari node saat ini
     const neighbors = adjacency.get(current.nodeId) ?? [];
     for (const { to, edge } of neighbors) {
-      const targetNode = nodeMap.get(to);
-      let nextMask = current.mask;
-      let nextRemainingPackages = current.remainingPackages;
-
-      if (stopBitIndex.has(to)) {
-        const bit = 1 << stopBitIndex.get(to);
-        if ((current.mask & bit) === 0) {
-          nextMask = current.mask | bit;
-          nextRemainingPackages = Math.max(
-            0,
-            current.remainingPackages - Math.max(0, targetNode?.packages ?? 0),
-          );
-        }
-      }
-
-      const nextStateKey = `${to}|${nextMask}`;
-      if (closedSet.has(nextStateKey)) {
+      if (closedSet.has(to)) {
         continue;
       }
 
-      const stepCost = computeTransitionCost(
-        edge,
-        current.remainingPackages,
-        normalization,
-        weights,
-      );
+      const stepCost = computeEdgeCost(edge, normalization, weights);
       const nextCost = current.cost + stepCost;
 
-      const knownBest = bestCostByState.get(nextStateKey);
+      const knownBest = bestCostByNode.get(to);
       if (knownBest !== undefined && nextCost >= knownBest) {
         continue;
       }
 
-      bestCostByState.set(nextStateKey, nextCost);
+      bestCostByNode.set(to, nextCost);
       openQueue.push({
         nodeId: to,
-        mask: nextMask,
-        remainingPackages: nextRemainingPackages,
         cost: nextCost,
-        stateKey: nextStateKey,
         parent: current,
         viaEdge: edge,
         stepCost,
@@ -469,28 +342,33 @@ export function runStateSpaceUCS({ nodes, edges, weights, returnToDepot = false 
   if (!goalState) {
     return {
       success: false,
-      error: returnToDepot
-        ? "Tidak ditemukan rute yang menjangkau seluruh lokasi pengantaran lalu kembali ke Depot. Periksa apakah ada node yang terisolasi."
-        : "Tidak ditemukan rute yang menjangkau seluruh lokasi pengantaran. Periksa apakah ada node yang terisolasi.",
+      error: `Tidak ditemukan jalur terhubung dari "${startNode.name}" ke "${endNode.name}". Periksa apakah ada titik yang terisolasi.`,
+      startState: startStateMeta,
+      endState: {
+        nodeId: endNode.id,
+        nodeName: endNode.name,
+        cost: null,
+        label: endNode.name,
+      },
       metrics: {
         expandedNodes,
         maxQueueSize,
         executionTimeMs,
-        stopCount: stops.length,
-        theoreticalStateSpace: nodes.length * (1 << stops.length),
+        nodeCount: nodes.length,
+        edgeCount: edges.length,
       },
       traceLogs: initialLogs,
     };
   }
 
-  // Susun traceLogs: 20 iterasi awal + iterasi final (tanpa duplikasi jika iterasi final <= 20)
+  // Susun traceLogs (pastikan iterasi final selalu tercakup)
   const traceLogs = [...initialLogs];
   const lastInitial = traceLogs[traceLogs.length - 1];
   if (!lastInitial || lastInitial.iteration !== goalState.logEntry.iteration) {
     traceLogs.push(goalState.logEntry);
   }
 
-  // Rekonstruksi jalur optimal dari goalState kembali ke Depot
+  // Rekonstruksi jalur terdekat dari goalState kembali ke startNode
   const reversedStates = [];
   let cursor = goalState.state;
   while (cursor) {
@@ -518,63 +396,49 @@ export function runStateSpaceUCS({ nodes, edges, weights, returnToDepot = false 
         to: step.nodeId,
         distanceKm: step.viaEdge.distanceKm,
         durationMin: step.viaEdge.durationMin,
-        loadPackages: prev.remainingPackages,
         stepCost: step.stepCost,
       });
     }
   }
 
-  // Urutan kunjungan pertama tiap lokasi pengantaran (untuk nomor 1, 2, 3, ...)
-  const visitedStopsOrder = [];
-  const seenStops = new Set();
-  for (const nodeId of pathNodeIds) {
-    const node = nodeMap.get(nodeId);
-    if (node?.type === "stop" && !seenStops.has(nodeId)) {
-      seenStops.add(nodeId);
-      visitedStopsOrder.push(nodeId);
-    }
-  }
-
   const playbackFrames = buildStepByStepFrames({
-    depot,
-    stops,
+    startNode,
+    endNode,
     nodeMap,
-    stopBitIndex,
-    goalMask,
     adjacency,
     normalization,
     weights,
-    totalExpanded: expandedNodes,
-    returnToDepot,
   });
 
-  // Statistik node fisik pada rute (berbeda dengan jumlah state yang diekspansi)
-  const uniqueNodesOnRoute = new Set(pathNodeIds).size;
-  const revisitCount = pathNodeIds.length - uniqueNodesOnRoute;
+  const endStateMeta = {
+    nodeId: endNode.id,
+    nodeName: endNode.name,
+    cost: Number(goalState.state.cost.toFixed(4)),
+    label: endNode.name,
+  };
 
   return {
     success: true,
+    startState: startStateMeta,
+    endState: endStateMeta,
     route: {
       pathNodeIds,
       pathNodes,
       pathEdges,
-      visitedStopsOrder,
-      returnToDepot,
+      startNodeId: startNode.id,
+      endNodeId: endNode.id,
       nodesOnRouteCount: pathNodeIds.length,
-      uniqueNodesOnRoute,
-      revisitCount,
       segmentCount: pathEdges.length,
       totalCost: Number(goalState.state.cost.toFixed(4)),
       totalDistanceKm: Number(totalDistanceKm.toFixed(2)),
       totalDurationMin: Number(totalDurationMin.toFixed(1)),
-      totalPackages,
     },
     metrics: {
       expandedNodes,
       maxQueueSize,
       executionTimeMs,
-      stopCount: stops.length,
-      theoreticalStateSpace: nodes.length * (1 << stops.length),
+      nodeCount: nodes.length,
+      edgeCount: edges.length,
     },
     traceLogs,
     playbackFrames,

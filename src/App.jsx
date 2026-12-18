@@ -9,7 +9,9 @@ import {
   haversineDistanceKm,
 } from "./utils/geo";
 import { fetchRoadSegment } from "./utils/roadRouting";
-import { MAX_UCS_STOPS, runStateSpaceUCS } from "./algorithms/ucsAlgorithm";
+import { runShortestPathUCS } from "./algorithms/ucsAlgorithm";
+
+const DEFAULT_WEIGHTS = { w1: 0.6, w2: 0.4 };
 
 export default function App() {
   const [nodes, setNodes] = useState(() =>
@@ -21,19 +23,16 @@ export default function App() {
   const [activePreset, setActivePreset] = useState("small");
   const [fitTrigger, setFitTrigger] = useState(1);
 
-  const [activeMode, setActiveMode] = useState("add-stop");
+  const [activeMode, setActiveMode] = useState("add-node");
   const [showEdgeLabels, setShowEdgeLabels] = useState(true);
   const [followRoads, setFollowRoads] = useState(true);
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
 
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [activeTab, setActiveTab] = useState("summary");
-  const [weights, setWeights] = useState({
-    w1: 0.4,
-    w2: 0.4,
-    w3: 0.2,
-  });
-  const [returnToDepot, setReturnToDepot] = useState(true);
+  const [weights, setWeights] = useState(DEFAULT_WEIGHTS);
+  const [startNodeId, setStartNodeId] = useState(PRESETS.small.defaultStartId);
+  const [endNodeId, setEndNodeId] = useState(PRESETS.small.defaultEndId);
 
   const [ucsResult, setUcsResult] = useState(null);
   const [isRouteStale, setIsRouteStale] = useState(false);
@@ -45,9 +44,8 @@ export default function App() {
   const [playbackSpeed, setPlaybackSpeed] = useState("normal");
 
   const [statusNotice, setStatusNotice] = useState(
-    "Skenario Kecil siap (4 tujuan). Jalankan UCS untuk menghitung urutan antar.",
+    "Skenario Kecil siap (5 titik). Pilih Start & Goal lalu jalankan UCS.",
   );
-  const [limitWarning, setLimitWarning] = useState("");
 
   const playbackFrames = ucsResult?.success
     ? (ucsResult.playbackFrames ?? [])
@@ -62,12 +60,10 @@ export default function App() {
 
     const delayMs =
       playbackSpeed === "slow"
-        ? 450
+        ? 550
         : playbackSpeed === "fast"
-          ? 35
-          : playbackFrames.length > 60
-            ? 90
-            : 160;
+          ? 120
+          : 300;
 
     const timer = window.setTimeout(() => {
       setFrameIndex((prev) => {
@@ -83,7 +79,8 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [isAnimating, frameIndex, playbackFrames.length, playbackSpeed]);
 
-  // Keyboard shortcuts during UCS playback: Space (Play/Pause), ArrowLeft/Right (Prev/Next step)
+  // Keyboard shortcuts during UCS playback:
+  // Space (Play/Pause), ArrowRight (maju sampai Goal mentok), ArrowLeft (mundur sampai Start mentok)
   useEffect(() => {
     if (!ucsResult?.success || playbackFrames.length === 0) return undefined;
 
@@ -157,17 +154,35 @@ export default function App() {
   };
 
   const handleResetWeights = () => {
-    setWeights({ w1: 0.4, w2: 0.4, w3: 0.2 });
+    setWeights(DEFAULT_WEIGHTS);
     markRouteStale();
   };
 
-  const handleReturnToDepotChange = (value) => {
-    setReturnToDepot(value);
-    if (ucsResult?.success && ucsResult.route.returnToDepot !== value) {
+  const handleStartNodeChange = (nextId) => {
+    const resolvedId = nextId || null;
+    setStartNodeId(resolvedId);
+    if (ucsResult?.success && ucsResult.route.startNodeId !== resolvedId) {
       markRouteStale();
     } else if (ucsResult && !ucsResult.success) {
       setUcsResult(null);
     }
+  };
+
+  const handleEndNodeChange = (nextId) => {
+    const resolvedId = nextId || null;
+    setEndNodeId(resolvedId);
+    if (ucsResult?.success && ucsResult.route.endNodeId !== resolvedId) {
+      markRouteStale();
+    } else if (ucsResult && !ucsResult.success) {
+      setUcsResult(null);
+    }
+  };
+
+  const handleSwapStartEnd = () => {
+    if (!startNodeId && !endNodeId) return;
+    setStartNodeId(endNodeId);
+    setEndNodeId(startNodeId);
+    markRouteStale();
   };
 
   const handleLoadPreset = (presetKey) => {
@@ -175,152 +190,59 @@ export default function App() {
     if (!preset) return;
     setNodes(preset.nodes.map((n) => ({ ...n })));
     setEdges(preset.edges.map((e) => ({ ...e })));
+    setStartNodeId(preset.defaultStartId);
+    setEndNodeId(preset.defaultEndId);
     setActivePreset(presetKey);
     setSelectedEdgeId(null);
     clearUcsResult();
-    setLimitWarning("");
     setFitTrigger((prev) => prev + 1);
     setStatusNotice(
-      `${preset.name} dimuat (${preset.nodes.length} node, ${preset.edges.length} edge).`,
+      `${preset.name} dimuat (${preset.nodes.length} titik, ${preset.edges.length} jalur).`,
     );
   };
 
   const handleResetGraph = () => {
     setNodes([]);
     setEdges([]);
+    setStartNodeId(null);
+    setEndNodeId(null);
     setActivePreset(null);
     setSelectedEdgeId(null);
     clearUcsResult();
-    setLimitWarning("");
-    setActiveMode("add-depot");
-    setStatusNotice("Graph dikosongkan. Klik peta untuk menempatkan Depot.");
+    setActiveMode("add-node");
+    setStatusNotice("Graph dikosongkan. Klik peta untuk menambah titik lokasi.");
   };
 
-  const handleSetDepot = (lat, lng) => {
-    setActivePreset(null);
-    setLimitWarning("");
-    clearUcsResult();
-    setNodes((prev) => {
-      const existingDepot = prev.find((n) => n.type === "depot");
-      if (existingDepot) {
-        const updatedDepot = { ...existingDepot, lat, lng };
-        const nextNodes = prev.map((n) =>
-          n.id === existingDepot.id ? updatedDepot : n,
-        );
-
-        const affectedEdges = [];
-        setEdges((prevEdges) =>
-          prevEdges.map((edge) => {
-            if (edge.from !== existingDepot.id && edge.to !== existingDepot.id)
-              return edge;
-            const otherId =
-              edge.from === existingDepot.id ? edge.to : edge.from;
-            const otherNode = nextNodes.find((n) => n.id === otherId);
-            if (!otherNode) return edge;
-
-            const fromNode =
-              edge.from === existingDepot.id ? updatedDepot : otherNode;
-            const toNode =
-              edge.to === existingDepot.id ? updatedDepot : otherNode;
-            affectedEdges.push({ edgeId: edge.id, fromNode, toNode });
-
-            if (edge.isManual) {
-              return { ...edge, geometry: null, isRoadSnapped: false };
-            }
-
-            const distanceKm = Math.max(
-              0.1,
-              haversineDistanceKm(lat, lng, otherNode.lat, otherNode.lng),
-            );
-            return {
-              ...edge,
-              distanceKm,
-              durationMin: estimateDurationMin(distanceKm),
-              geometry: null,
-              isRoadSnapped: false,
-            };
-          }),
-        );
-
-        affectedEdges.forEach(({ edgeId, fromNode, toNode }) => {
-          fetchRoadSegment(fromNode, toNode).then((road) => {
-            if (!road) return;
-            setEdges((currEdges) =>
-              currEdges.map((edge) => {
-                if (edge.id !== edgeId) return edge;
-                return {
-                  ...edge,
-                  geometry: road.geometry,
-                  isRoadSnapped: true,
-                  ...(edge.isManual
-                    ? {}
-                    : {
-                        distanceKm: road.distanceKm,
-                        durationMin: estimateDurationMin(road.distanceKm),
-                      }),
-                };
-              }),
-            );
-          });
-        });
-
-        return nextNodes;
-      }
-
-      return [
-        {
-          id: "depot",
-          name: "Depot Utama",
-          type: "depot",
-          lat,
-          lng,
-          packages: 0,
-        },
-        ...prev,
-      ];
-    });
-    setStatusNotice(
-      "Depot ditempatkan. Gunakan alat Tambah Lokasi untuk menambah tujuan.",
-    );
-  };
-
-  const handleAddStop = (stopData) => {
-    const stopCount = nodes.filter((n) => n.type === "stop").length;
-    if (!stopData || stopCount >= MAX_UCS_STOPS) {
-      setLimitWarning(
-        `Maksimal ${MAX_UCS_STOPS} lokasi tujuan untuk mencegah State-Space Explosion O(N · 2^N) pada memori browser saat menjalankan UCS.`,
-      );
-      return;
-    }
+  const handleAddNode = (nodeData) => {
+    if (!nodeData) return;
 
     const newNode = {
-      id: `stop-${Date.now()}`,
-      name: stopData.name,
-      type: "stop",
-      lat: stopData.lat,
-      lng: stopData.lng,
-      packages: stopData.packages,
+      id: `node-${Date.now()}`,
+      name: nodeData.name,
+      lat: nodeData.lat,
+      lng: nodeData.lng,
     };
 
     const hadResult = Boolean(ucsResult?.success);
+    if (!startNodeId) {
+      setStartNodeId(newNode.id);
+    } else if (!endNodeId && startNodeId !== newNode.id) {
+      setEndNodeId(newNode.id);
+    }
+
     setNodes((prev) => [...prev, newNode]);
     setActivePreset(null);
-    setLimitWarning("");
     clearUcsResult();
     setStatusNotice(
       hadResult
-        ? `"${newNode.name}" (${newNode.packages} paket) ditambahkan. Hubungkan jalur lalu jalankan ulang UCS.`
-        : `"${newNode.name}" (${newNode.packages} paket) ditambahkan. Gunakan Hubungkan Jalur untuk membuat edge.`,
+        ? `"${newNode.name}" ditambahkan. Hubungkan jalur lalu jalankan ulang UCS.`
+        : `"${newNode.name}" ditambahkan. Gunakan Hubungkan Jalur untuk membuat edge.`,
     );
   };
 
   const handleUpdateNode = (nodeId, updates) => {
     const prevNode = nodes.find((n) => n.id === nodeId);
     const nameChanged = prevNode && prevNode.name !== updates.name;
-    const packagesChanged =
-      prevNode &&
-      prevNode.type === "stop" &&
-      prevNode.packages !== updates.packages;
 
     setNodes((prev) =>
       prev.map((n) => (n.id === nodeId ? { ...n, ...updates } : n)),
@@ -331,6 +253,14 @@ export default function App() {
         if (!prev?.success) return prev;
         return {
           ...prev,
+          startState:
+            prev.startState?.nodeId === nodeId
+              ? { ...prev.startState, nodeName: updates.name, label: updates.name }
+              : prev.startState,
+          endState:
+            prev.endState?.nodeId === nodeId
+              ? { ...prev.endState, nodeName: updates.name, label: updates.name }
+              : prev.endState,
           route: {
             ...prev.route,
             pathNodes: prev.route.pathNodes.map((n) =>
@@ -358,34 +288,38 @@ export default function App() {
       });
     }
 
-    if (packagesChanged) {
-      markRouteStale();
-    }
-
     setActivePreset(null);
-    setStatusNotice(
-      packagesChanged && ucsResult?.success
-        ? `Titik "${updates.name}" diperbarui (${updates.packages} paket) — hitung ulang UCS.`
-        : `Titik "${updates.name}" diperbarui.`,
-    );
+    setStatusNotice(`Titik "${updates.name}" diperbarui.`);
   };
 
   const handleDeleteNode = (nodeId) => {
     const target = nodes.find((n) => n.id === nodeId);
+    const remainingNodes = nodes.filter((n) => n.id !== nodeId);
     const hadResult = Boolean(ucsResult?.success);
-    setNodes((prev) => prev.filter((n) => n.id !== nodeId));
+    setNodes(remainingNodes);
     setEdges((prev) =>
       prev.filter((e) => e.from !== nodeId && e.to !== nodeId),
     );
+    if (startNodeId === nodeId) {
+      const nextStart =
+        remainingNodes.find((n) => n.id !== endNodeId) ??
+        remainingNodes[0] ??
+        null;
+      setStartNodeId(nextStart?.id ?? null);
+    }
+    if (endNodeId === nodeId) {
+      const nextEnd =
+        remainingNodes.find((n) => n.id !== startNodeId) ?? null;
+      setEndNodeId(nextEnd?.id ?? null);
+    }
     setSelectedEdgeId(null);
     setActivePreset(null);
-    setLimitWarning("");
     clearUcsResult();
     if (target) {
       setStatusNotice(
         hadResult
-          ? `Titik "${target.name}" dihapus. Rute sebelumnya dibersihkan — jalankan ulang UCS.`
-          : `Titik "${target.name}" dan edge terkait dihapus.`,
+          ? `Titik "${target.name}" dihapus. Jalur sebelumnya dibersihkan — jalankan ulang UCS.`
+          : `Titik "${target.name}" dan jalur terkait dihapus.`,
       );
     }
   };
@@ -466,7 +400,7 @@ export default function App() {
     setActivePreset(null);
     markRouteStale();
     setStatusNotice(
-      `Bobot edge diperbarui: ${updates.distanceKm.toFixed(2)} km · ${updates.durationMin.toFixed(1)} mnt.`,
+      `Bobot jalur diperbarui: ${updates.distanceKm.toFixed(2)} km · ${updates.durationMin.toFixed(1)} mnt.`,
     );
   };
 
@@ -478,19 +412,22 @@ export default function App() {
     clearUcsResult();
     setStatusNotice(
       hadResult
-        ? "Edge jalur dihapus. Rute sebelumnya dibersihkan — jalankan ulang UCS."
-        : "Edge jalur dihapus.",
+        ? "Jalur dihapus. Hasil sebelumnya dibersihkan — jalankan ulang UCS."
+        : "Jalur dihapus.",
     );
   };
 
   const handleRunUCS = () => {
-    const result = runStateSpaceUCS({ nodes, edges, weights, returnToDepot });
+    const result = runShortestPathUCS({
+      nodes,
+      edges,
+      weights,
+      startNodeId,
+      endNodeId,
+    });
 
     if (!result.success) {
       setUcsResult(result);
-      if (nodes.filter((n) => n.type === "stop").length > MAX_UCS_STOPS) {
-        setLimitWarning(result.error);
-      }
       setInspectorOpen(true);
       setActiveTab("summary");
       setStatusNotice(result.error);
@@ -499,10 +436,10 @@ export default function App() {
 
     const scenarioLabel =
       activePreset === "small"
-        ? "Skenario Kecil (4 Tujuan)"
+        ? "Skenario Kecil (5 Titik)"
         : activePreset === "large"
-          ? "Skenario Besar (7 Tujuan)"
-          : `Graph Kustom (${result.metrics.stopCount} Tujuan)`;
+          ? "Skenario Besar (8 Titik)"
+          : `Graph Kustom (${result.metrics.nodeCount} Titik)`;
 
     setUcsResult({ ...result, scenarioName: scenarioLabel });
     setIsRouteStale(false);
@@ -510,17 +447,18 @@ export default function App() {
       setFrameIndex(0);
       setIsAnimating(true);
     } else {
-      setFrameIndex(null);
+      setFrameIndex(0);
       setIsAnimating(false);
     }
     setBenchmarkHistory((prev) => [
       {
         id: `run-${Date.now()}`,
-        scenarioName: scenarioLabel,
-        stopCount: result.metrics.stopCount,
+        scenarioName: `${result.startState.nodeName} → ${result.endState.nodeName}`,
+        nodeCount: result.metrics.nodeCount,
         expandedNodes: result.metrics.expandedNodes,
         maxQueueSize: result.metrics.maxQueueSize,
         executionTimeMs: result.metrics.executionTimeMs,
+        totalDistanceKm: result.route.totalDistanceKm,
         totalCost: result.route.totalCost,
       },
       ...prev,
@@ -529,7 +467,7 @@ export default function App() {
     setInspectorOpen(true);
     setActiveTab("summary");
     setStatusNotice(
-      `UCS selesai (${result.metrics.executionTimeMs.toFixed(2)} ms) — Closed ${result.metrics.expandedNodes.toLocaleString("id-ID")}, Max Queue ${result.metrics.maxQueueSize.toLocaleString("id-ID")}.`,
+      `Jalur terdekat ditemukan (${result.route.totalDistanceKm.toFixed(2)} km, ${result.route.totalDurationMin.toFixed(1)} mnt) — Closed ${result.metrics.expandedNodes}, Max Queue ${result.metrics.maxQueueSize}.`,
     );
   };
 
@@ -599,6 +537,10 @@ export default function App() {
         <MapCanvas
           nodes={nodes}
           edges={edges}
+          startNodeId={startNodeId}
+          endNodeId={endNodeId}
+          onStartNodeChange={handleStartNodeChange}
+          onEndNodeChange={handleEndNodeChange}
           ucsResult={ucsResult}
           activeFrame={activeFrame}
           frameIndex={frameIndex ?? 0}
@@ -621,10 +563,7 @@ export default function App() {
           onToggleFollowRoads={() => setFollowRoads((prev) => !prev)}
           fitTrigger={fitTrigger}
           statusNotice={statusNotice}
-          limitWarning={limitWarning}
-          onDismissLimitWarning={() => setLimitWarning("")}
-          onSetDepot={handleSetDepot}
-          onAddStop={handleAddStop}
+          onAddNode={handleAddNode}
           onUpdateNode={handleUpdateNode}
           onDeleteNode={handleDeleteNode}
           onConnectNodes={handleConnectNodes}
@@ -636,11 +575,15 @@ export default function App() {
 
         {inspectorOpen && (
           <RightInspector
+            nodes={nodes}
             weights={weights}
             onWeightChange={handleWeightChange}
             onResetWeights={handleResetWeights}
-            returnToDepot={returnToDepot}
-            onReturnToDepotChange={handleReturnToDepotChange}
+            startNodeId={startNodeId}
+            endNodeId={endNodeId}
+            onStartNodeChange={handleStartNodeChange}
+            onEndNodeChange={handleEndNodeChange}
+            onSwapStartEnd={handleSwapStartEnd}
             isRouteStale={isRouteStale}
             activeTab={activeTab}
             onSelectTab={setActiveTab}

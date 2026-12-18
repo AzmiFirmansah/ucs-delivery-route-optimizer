@@ -69,7 +69,7 @@ export default function CommandHeader({
             Papan Rute UCS
           </h1>
           <span className="hidden xl:inline text-xs text-[#F5D0D0] truncate">
-            Optimasi Pengantaran Barang
+            Pencarian Jalur Terdekat
           </span>
         </div>
 
@@ -109,7 +109,7 @@ export default function CommandHeader({
                 activePreset === "small" ? "text-[#FCA5A5]" : "text-[#F5D0D0]/80"
               }`}
             >
-              4
+              5
             </span>
           </button>
 
@@ -129,7 +129,7 @@ export default function CommandHeader({
                 activePreset === "large" ? "text-[#FCA5A5]" : "text-[#F5D0D0]/80"
               }`}
             >
-              7
+              8
             </span>
           </button>
         </div>
@@ -153,7 +153,7 @@ export default function CommandHeader({
           title={
             isAnimating
               ? "Jeda simulasi UCS (Spasi)"
-              : "Jalankan pencarian rute optimal UCS"
+              : "Jalankan pencarian jalur terdekat UCS"
           }
           className={`h-9 px-4 rounded-[4px] bg-[#141111] hover:bg-[#1E1919] active:bg-[#0A0808] text-[#F5F0EE] text-xs font-semibold inline-flex items-center gap-2 transition-colors duration-150 cursor-pointer border ${
             isAnimating ? "border-[#DC2626]" : "border-[#F5F0EE]/20"

@@ -44,15 +44,9 @@ const OSM_ATTRIBUTION =
 
 const MAP_MODES = [
   {
-    id: "add-depot",
-    label: "Tambah Depot",
-    hint: "Klik peta untuk menempatkan titik awal Depot",
-    icon: Flag,
-  },
-  {
-    id: "add-stop",
-    label: "Tambah Lokasi",
-    hint: "Klik peta untuk menambah titik pengantaran (maks. 9)",
+    id: "add-node",
+    label: "Tambah Titik",
+    hint: "Klik peta untuk menambah titik lokasi pada graph",
     icon: MapPin,
   },
   {
@@ -64,21 +58,22 @@ const MAP_MODES = [
 ];
 
 function createNodeIcon({
-  type,
   badgeText,
-  visitOrder,
+  stepOrder,
+  isStartNode,
+  isEndNode,
+  isOnOptimalPath,
   isConnectSource,
   isSelected,
   isActiveSearchNode,
 }) {
-  const isDepot = type === "depot";
-  const hasOrder = !isDepot && Number.isInteger(visitOrder);
-  const bgColor = isDepot
+  const hasStep = Number.isInteger(stepOrder);
+  const bgColor = isStartNode
     ? "#0E0C0C"
-    : hasOrder || isActiveSearchNode
+    : isEndNode || isOnOptimalPath || isActiveSearchNode
       ? "#991B1B"
       : "#3A3232";
-  const borderRadius = isDepot ? "5px" : "9999px";
+  const borderRadius = isStartNode ? "5px" : "9999px";
 
   const ringStyle = isActiveSearchNode
     ? "box-shadow: 0 0 0 4px rgba(239,68,68,0.42), 0 0 0 2px #EF4444, 0 2px 8px rgba(0,0,0,0.55);"
@@ -86,14 +81,45 @@ function createNodeIcon({
       ? "box-shadow: 0 0 0 3px #EF4444, 0 2px 6px rgba(0,0,0,0.5);"
       : isSelected
         ? "box-shadow: 0 0 0 3px #F5F0EE, 0 2px 6px rgba(0,0,0,0.5);"
-        : hasOrder
-          ? "box-shadow: 0 0 0 2px #EF4444, 0 2px 6px rgba(0,0,0,0.45);"
-          : "box-shadow: 0 2px 6px rgba(0,0,0,0.45);";
+        : isEndNode
+          ? "box-shadow: 0 0 0 2.5px #DC2626, 0 2px 6px rgba(0,0,0,0.5);"
+          : isOnOptimalPath
+            ? "box-shadow: 0 0 0 2px #EF4444, 0 2px 6px rgba(0,0,0,0.45);"
+            : "box-shadow: 0 2px 6px rgba(0,0,0,0.45);";
 
-  const size = isDepot ? 30 : 28;
-  const fontSize = isDepot ? 12 : 11;
+  const size = isStartNode || isEndNode ? 30 : 28;
+  const fontSize = isStartNode || isEndNode ? 12 : 11;
 
-  const orderBadgeHtml = hasOrder
+  const roleTagText =
+    isStartNode && isEndNode
+      ? "S·E"
+      : isStartNode
+        ? "S"
+        : isEndNode
+          ? "E"
+          : "";
+
+  const roleBadgeHtml = roleTagText
+    ? `<span style="
+        position:absolute;
+        bottom:-9px;
+        left:50%;
+        transform:translateX(-50%);
+        padding:1px 4px;
+        border-radius:2px;
+        background:${isEndNode && !isStartNode ? "#991B1B" : "#141111"};
+        border:1px solid ${isEndNode ? "#EF4444" : "#6B5E5B"};
+        color:#FAF8F6;
+        font-family:'JetBrains Mono', monospace;
+        font-size:8px;
+        font-weight:700;
+        line-height:1.1;
+        white-space:nowrap;
+        box-shadow:0 1px 3px rgba(0,0,0,0.55);
+      ">${roleTagText}</span>`
+    : "";
+
+  const orderBadgeHtml = hasStep
     ? `<span style="
         position:absolute;
         top:-8px;
@@ -113,7 +139,7 @@ function createNodeIcon({
         font-weight:700;
         line-height:1;
         box-shadow:0 1px 3px rgba(0,0,0,0.5);
-      ">${visitOrder}</span>`
+      ">${stepOrder}</span>`
     : "";
 
   return L.divIcon({
@@ -138,6 +164,7 @@ function createNodeIcon({
         ${ringStyle}
       ">${badgeText}</div>
       ${orderBadgeHtml}
+      ${roleBadgeHtml}
     </div>`,
   });
 }
@@ -160,7 +187,7 @@ function MapInteractionLayer({ activeMode, onMapClick }) {
 
   useEffect(() => {
     const container = map.getContainer();
-    if (activeMode === "add-depot" || activeMode === "add-stop") {
+    if (activeMode === "add-node") {
       container.classList.add("map-cursor-crosshair");
     } else {
       container.classList.remove("map-cursor-crosshair");
@@ -209,6 +236,10 @@ function MapResizeController({ resizeSignal }) {
 export default function MapCanvas({
   nodes,
   edges,
+  startNodeId = null,
+  endNodeId = null,
+  onStartNodeChange,
+  onEndNodeChange,
   ucsResult,
   activeFrame,
   frameIndex = 0,
@@ -231,10 +262,7 @@ export default function MapCanvas({
   onToggleFollowRoads,
   fitTrigger,
   statusNotice,
-  limitWarning,
-  onDismissLimitWarning,
-  onSetDepot,
-  onAddStop,
+  onAddNode,
   onUpdateNode,
   onDeleteNode,
   onConnectNodes,
@@ -243,9 +271,8 @@ export default function MapCanvas({
   selectedEdgeId,
   onSelectEdge,
 }) {
-  const [pendingStopCoord, setPendingStopCoord] = useState(null);
-  const [newStopName, setNewStopName] = useState("");
-  const [newStopPackages, setNewStopPackages] = useState("4");
+  const [pendingNodeCoord, setPendingNodeCoord] = useState(null);
+  const [newNodeName, setNewNodeName] = useState("");
 
   const [connectSourceId, setConnectSourceId] = useState(null);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
@@ -254,14 +281,11 @@ export default function MapCanvas({
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const edgeMap = useMemo(() => new Map(edges.map((e) => [e.id, e])), [edges]);
 
-  const stopIndexMap = useMemo(() => {
+  const nodeIndexMap = useMemo(() => {
     const map = new Map();
-    let idx = 1;
-    for (const node of nodes) {
-      if (node.type === "stop") {
-        map.set(node.id, idx++);
-      }
-    }
+    nodes.forEach((node, idx) => {
+      map.set(node.id, idx + 1);
+    });
     return map;
   }, [nodes]);
 
@@ -325,13 +349,20 @@ export default function MapCanvas({
     return map;
   }, [optimalRoute]);
 
-  const visitOrderMap = useMemo(() => {
+  const pathStepMap = useMemo(() => {
     const map = new Map();
     if (!optimalRoute) return map;
-    optimalRoute.visitedStopsOrder.forEach((nodeId, idx) => {
-      map.set(nodeId, idx + 1);
+    optimalRoute.pathNodeIds.forEach((nodeId, idx) => {
+      if (idx > 0 && idx < optimalRoute.pathNodeIds.length - 1) {
+        map.set(nodeId, idx);
+      }
     });
     return map;
+  }, [optimalRoute]);
+
+  const optimalNodeIdSet = useMemo(() => {
+    if (!optimalRoute) return new Set();
+    return new Set(optimalRoute.pathNodeIds);
   }, [optimalRoute]);
 
   const selectedEdge = useMemo(
@@ -346,31 +377,19 @@ export default function MapCanvas({
 
   const activeConnectSourceId =
     activeMode === "connect-edge" ? connectSourceId : null;
-  const activePendingStopCoord =
-    activeMode === "add-stop" ? pendingStopCoord : null;
+  const activePendingNodeCoord =
+    activeMode === "add-node" ? pendingNodeCoord : null;
 
   const handleMapClick = (latlng) => {
-    if (activeMode === "add-depot") {
+    if (activeMode === "add-node") {
       setSelectedNodeId(null);
       onSelectEdge(null);
-      onSetDepot(latlng.lat, latlng.lng);
+      setPendingNodeCoord({ lat: latlng.lat, lng: latlng.lng });
+      setNewNodeName(`Titik ${nodes.length + 1}`);
       return;
     }
 
-    if (activeMode === "add-stop") {
-      const currentStopCount = nodes.filter((n) => n.type === "stop").length;
-      if (currentStopCount >= 9) {
-        onAddStop(null);
-        return;
-      }
-      setSelectedNodeId(null);
-      onSelectEdge(null);
-      setPendingStopCoord({ lat: latlng.lat, lng: latlng.lng });
-      setNewStopName(`Lokasi ${currentStopCount + 1}`);
-      setNewStopPackages("4");
-      return;
-    }
-
+    setPendingNodeCoord(null);
     setConnectSourceId(null);
     setSelectedNodeId(null);
     onSelectEdge(null);
@@ -378,7 +397,7 @@ export default function MapCanvas({
 
   const handleNodeClick = (node) => {
     if (activeMode === "connect-edge") {
-      setPendingStopCoord(null);
+      setPendingNodeCoord(null);
       setSelectedNodeId(null);
 
       if (!activeConnectSourceId) {
@@ -396,28 +415,26 @@ export default function MapCanvas({
       return;
     }
 
-    setPendingStopCoord(null);
+    setPendingNodeCoord(null);
     onSelectEdge(null);
     setSelectedNodeId(node.id);
   };
 
-  const handleSubmitNewStop = (e) => {
+  const handleSubmitNewNode = (e) => {
     e.preventDefault();
-    if (!activePendingStopCoord) return;
-    const trimmedName = newStopName.trim() || `Lokasi ${nodes.length}`;
-    const parsedPackages = Math.max(1, parseInt(newStopPackages, 10) || 1);
+    if (!activePendingNodeCoord) return;
+    const trimmedName = newNodeName.trim() || `Titik ${nodes.length + 1}`;
 
-    onAddStop({
-      lat: activePendingStopCoord.lat,
-      lng: activePendingStopCoord.lng,
+    onAddNode({
+      lat: activePendingNodeCoord.lat,
+      lng: activePendingNodeCoord.lng,
       name: trimmedName,
-      packages: parsedPackages,
     });
-    setPendingStopCoord(null);
+    setPendingNodeCoord(null);
   };
 
   const currentModeObj =
-    MAP_MODES.find((m) => m.id === activeMode) ?? MAP_MODES[1];
+    MAP_MODES.find((m) => m.id === activeMode) ?? MAP_MODES[0];
   const connectSourceNode = activeConnectSourceId
     ? nodeMap.get(activeConnectSourceId)
     : null;
@@ -474,10 +491,12 @@ export default function MapCanvas({
             const hasActiveRouteOverlay = Boolean(
               optimalRoute || isExploringPlayback,
             );
+            const isMutedBackgroundEdge =
+              Boolean(optimalRoute) && !isOptimal && !isSelected;
 
             return (
               <Fragment
-                key={`${edge.id}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
+                key={`${edge.id}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
               >
                 {!isOptimal && (
                   <Polyline
@@ -485,12 +504,20 @@ export default function MapCanvas({
                     interactive={false}
                     pathOptions={{
                       color: "#141111",
-                      weight: isSelected ? 8 : hasActiveRouteOverlay ? 5 : 6.25,
+                      weight: isSelected
+                        ? 8
+                        : isMutedBackgroundEdge
+                          ? 3.5
+                          : hasActiveRouteOverlay
+                            ? 5
+                            : 6.25,
                       opacity: isSelected
                         ? 0.92
-                        : hasActiveRouteOverlay
-                          ? 0.55
-                          : 0.85,
+                        : isMutedBackgroundEdge
+                          ? 0.16
+                          : hasActiveRouteOverlay
+                            ? 0.55
+                            : 0.85,
                       lineCap: "round",
                       lineJoin: "round",
                     }}
@@ -499,33 +526,41 @@ export default function MapCanvas({
                 <Polyline
                   positions={positions}
                   pathOptions={{
-                    color: isSelected ? "#F5F0EE" : "#6096C8",
+                    color: isSelected
+                      ? "#F5F0EE"
+                      : isMutedBackgroundEdge
+                        ? "#574D4B"
+                        : "#6096C8",
                     weight: isSelected
                       ? 4.25
-                      : hasActiveRouteOverlay
-                        ? 2.5
-                        : 3.25,
+                      : isMutedBackgroundEdge
+                        ? 1.75
+                        : hasActiveRouteOverlay
+                          ? 2.5
+                          : 3.25,
                     dashArray: isSelected || isOptimal ? undefined : "7 5",
                     opacity: isSelected
                       ? 1
                       : isOptimal
                         ? 0.18
-                        : hasActiveRouteOverlay
-                          ? 0.55
-                          : 0.92,
+                        : isMutedBackgroundEdge
+                          ? 0.28
+                          : hasActiveRouteOverlay
+                            ? 0.55
+                            : 0.92,
                     lineCap: "round",
                     lineJoin: "round",
                   }}
                   eventHandlers={{
                     click: (e) => {
                       L.DomEvent.stopPropagation(e);
-                      setPendingStopCoord(null);
+                      setPendingNodeCoord(null);
                       setSelectedNodeId(null);
                       onSelectEdge(edge.id);
                     },
                   }}
                 >
-                  {showEdgeLabels && (
+                  {showEdgeLabels && (!optimalRoute || isOptimal || isSelected) && (
                     <Tooltip
                       permanent
                       direction="center"
@@ -623,7 +658,7 @@ export default function MapCanvas({
                     eventHandlers={{
                       click: (e) => {
                         L.DomEvent.stopPropagation(e);
-                        setPendingStopCoord(null);
+                        setPendingNodeCoord(null);
                         setSelectedNodeId(null);
                         onSelectEdge(seg.edgeId);
                       },
@@ -633,12 +668,12 @@ export default function MapCanvas({
               );
             })}
 
-          {/* Pending Stop Placement Preview */}
-          {activePendingStopCoord && (
+          {/* Pending Node Placement Preview */}
+          {activePendingNodeCoord && (
             <Marker
               position={[
-                activePendingStopCoord.lat,
-                activePendingStopCoord.lng,
+                activePendingNodeCoord.lat,
+                activePendingNodeCoord.lng,
               ]}
               icon={pendingPinIcon}
               interactive={false}
@@ -647,11 +682,11 @@ export default function MapCanvas({
 
           {/* Graph Nodes */}
           {nodes.map((node) => {
-            const isDepot = node.type === "depot";
-            const visitOrder = visitOrderMap.get(node.id);
-            const badgeText = isDepot
-              ? "D"
-              : String(stopIndexMap.get(node.id) ?? "");
+            const isStartNode = node.id === startNodeId;
+            const isEndNode = node.id === endNodeId;
+            const isOnOptimalPath = optimalNodeIdSet.has(node.id);
+            const stepOrder = pathStepMap.get(node.id);
+            const badgeText = String(nodeIndexMap.get(node.id) ?? "");
             const isConnectSource = activeConnectSourceId === node.id;
             const isSelected = selectedNodeId === node.id;
             const isActiveSearchNode =
@@ -659,13 +694,23 @@ export default function MapCanvas({
 
             return (
               <Marker
-                key={`${node.id}-${visitOrder ?? "none"}-${isActiveSearchNode ? "scan" : "idle"}`}
+                key={`${node.id}-${stepOrder ?? "none"}-${isStartNode ? "s" : ""}-${isEndNode ? "e" : ""}-${isOnOptimalPath ? "opt" : "bg"}-${isActiveSearchNode ? "scan" : "idle"}`}
                 position={[node.lat, node.lng]}
-                zIndexOffset={isActiveSearchNode ? 900 : isDepot ? 800 : 700}
+                zIndexOffset={
+                  isActiveSearchNode
+                    ? 900
+                    : isStartNode || isEndNode
+                      ? 820
+                      : isOnOptimalPath
+                        ? 780
+                        : 700
+                }
                 icon={createNodeIcon({
-                  type: node.type,
                   badgeText,
-                  visitOrder,
+                  stepOrder,
+                  isStartNode,
+                  isEndNode,
+                  isOnOptimalPath,
                   isConnectSource,
                   isSelected,
                   isActiveSearchNode,
@@ -679,20 +724,19 @@ export default function MapCanvas({
               >
                 <Tooltip
                   direction="top"
-                  offset={[0, isDepot ? -16 : -15]}
+                  offset={[0, isStartNode || isEndNode ? -16 : -15]}
                   className="node-name-tooltip"
                 >
-                  {visitOrder && (
-                    <span className="mr-1.5 font-mono text-[10px] font-bold text-[#F87171]">
-                      #{visitOrder}
+                  {(isStartNode || isEndNode) && (
+                    <span className="mr-1.5 font-mono text-[10px] font-bold text-[#FCA5A5]">
+                      {isStartNode && isEndNode
+                        ? "[Start · Goal]"
+                        : isStartNode
+                          ? "[Start]"
+                          : "[Goal]"}
                     </span>
                   )}
                   <span>{node.name}</span>
-                  {!isDepot && (
-                    <span className="ml-1.5 font-mono text-[10px] text-[#B3A6A2]">
-                      ({node.packages} pkt)
-                    </span>
-                  )}
                 </Tooltip>
               </Marker>
             );
@@ -785,33 +829,6 @@ export default function MapCanvas({
           </button>
         </div>
 
-        {/* State-Space Limit Warning Banner */}
-        {limitWarning && (
-          <div
-            role="alert"
-            className="absolute bottom-3.5 left-3.5 z-[1000] max-w-md px-3.5 py-2.5 rounded-[4px] bg-[#2D1415] border border-[#7F1D1D] text-[#FCA5A5] shadow-md flex items-start gap-2.5"
-          >
-            <AlertTriangle
-              className="w-4 h-4 shrink-0 mt-0.5"
-              strokeWidth={1.75}
-            />
-            <div className="text-xs leading-relaxed flex-1">
-              <strong className="font-bold block text-[#FECACA]">
-                Batas Maksimal 9 Lokasi Tujuan
-              </strong>
-              <span>{limitWarning}</span>
-            </div>
-            <button
-              type="button"
-              onClick={onDismissLimitWarning}
-              aria-label="Tutup peringatan"
-              className="p-0.5 rounded hover:bg-[#7F1D1D]/40 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" strokeWidth={1.75} />
-            </button>
-          </div>
-        )}
-
         {/* Expandable Step Detail Popover (anchored above bottom departure board) */}
         {ucsResult?.success && activeFrame && showStepDetails && (
           <div
@@ -853,11 +870,8 @@ export default function MapCanvas({
               <div className="px-3 py-2 flex items-center justify-between gap-2">
                 <span className="text-[11px] text-[#B3A6A2]">
                   {activeFrame.isGoal
-                    ? "Semua titik tujuan sudah dikunjungi."
-                    : "State berbiaya terkecil yang diambil dari Min-Heap."}
-                </span>
-                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded-[2px] bg-[#1E1919] border border-[#332B2B] text-[#F5F0EE] shrink-0">
-                  {activeFrame.bitmaskBinary}
+                    ? "Titik Goal tercapai dengan biaya kumulatif minimum."
+                    : "Node berbiaya terkecil yang diambil dari Min-Heap."}
                 </span>
               </div>
 
@@ -930,9 +944,6 @@ export default function MapCanvas({
                           #{idx + 1} {item.nodeName}
                         </span>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="text-[#B3A6A2]">
-                            {item.bitmaskBinary}
-                          </span>
                           <span
                             className={
                               idx === 0 ? "text-[#FCA5A5]" : "text-[#F5F0EE]"
@@ -950,20 +961,20 @@ export default function MapCanvas({
           </div>
         )}
 
-        {/* Floating Inline Form: Tambah Lokasi */}
-        {activePendingStopCoord && (
+        {/* Floating Inline Form: Tambah Titik */}
+        {activePendingNodeCoord && (
           <form
-            onSubmit={handleSubmitNewStop}
+            onSubmit={handleSubmitNewNode}
             className="absolute top-14 right-3.5 z-[1000] w-72 bg-[#141111] border border-[#332B2B] rounded-[4px] shadow-xl overflow-hidden"
           >
             <div className="px-3.5 py-2.5 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between">
               <h3 className="text-xs font-bold text-[#F5F0EE]">
-                Tambah Lokasi Pengantaran
+                Tambah Titik Lokasi
               </h3>
               <button
                 type="button"
-                onClick={() => setPendingStopCoord(null)}
-                aria-label="Batal tambah lokasi"
+                onClick={() => setPendingNodeCoord(null)}
+                aria-label="Batal tambah titik"
                 className="p-0.5 rounded text-[#B3A6A2] hover:text-[#F5F0EE] hover:bg-[#332B2B] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" strokeWidth={1.75} />
@@ -971,49 +982,31 @@ export default function MapCanvas({
             </div>
             <div className="p-3.5 space-y-3">
               <div className="font-mono text-[11px] text-[#B3A6A2] tabular-nums">
-                {activePendingStopCoord.lat.toFixed(4)},{" "}
-                {activePendingStopCoord.lng.toFixed(4)}
+                {activePendingNodeCoord.lat.toFixed(4)},{" "}
+                {activePendingNodeCoord.lng.toFixed(4)}
               </div>
               <div>
                 <label
-                  htmlFor="input-stop-name"
+                  htmlFor="input-node-name"
                   className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
                 >
                   Nama Lokasi
                 </label>
                 <input
-                  id="input-stop-name"
+                  id="input-node-name"
                   type="text"
                   required
                   autoFocus
-                  value={newStopName}
-                  onChange={(e) => setNewStopName(e.target.value)}
+                  value={newNodeName}
+                  onChange={(e) => setNewNodeName(e.target.value)}
                   placeholder="Contoh: Pasar Rau Serang"
                   className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] text-xs text-[#F5F0EE] bg-[#1E1919] placeholder:text-[#8C7E7A]"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="input-stop-packages"
-                  className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
-                >
-                  Jumlah Paket
-                </label>
-                <input
-                  id="input-stop-packages"
-                  type="number"
-                  min="1"
-                  max="100"
-                  required
-                  value={newStopPackages}
-                  onChange={(e) => setNewStopPackages(e.target.value)}
-                  className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919]"
                 />
               </div>
               <div className="flex items-center justify-end gap-2 pt-1">
                 <button
                   type="button"
-                  onClick={() => setPendingStopCoord(null)}
+                  onClick={() => setPendingNodeCoord(null)}
                   className="h-8 px-3 rounded-[3px] border border-[#332B2B] bg-[#1E1919] hover:bg-[#282222] text-xs font-medium text-[#B3A6A2] hover:text-[#F5F0EE] cursor-pointer"
                 >
                   Batal
@@ -1031,7 +1024,7 @@ export default function MapCanvas({
         )}
 
         {/* Floating Inline Inspector: Edit Bobot Edge */}
-        {selectedEdge && !activePendingStopCoord && (
+        {selectedEdge && !activePendingNodeCoord && (
           <EdgeEditorPanel
             key={selectedEdge.id}
             edge={selectedEdge}
@@ -1049,10 +1042,14 @@ export default function MapCanvas({
         )}
 
         {/* Floating Inline Inspector: Edit / Hapus Node */}
-        {selectedNode && !selectedEdge && !activePendingStopCoord && (
+        {selectedNode && !selectedEdge && !activePendingNodeCoord && (
           <NodeEditorPanel
             key={selectedNode.id}
             node={selectedNode}
+            isStartNode={selectedNode.id === startNodeId}
+            isEndNode={selectedNode.id === endNodeId}
+            onSetAsStart={() => onStartNodeChange?.(selectedNode.id)}
+            onSetAsEnd={() => onEndNodeChange?.(selectedNode.id)}
             onSave={(updates) => {
               onUpdateNode(selectedNode.id, updates);
               setSelectedNodeId(null);
@@ -1219,20 +1216,20 @@ export default function MapCanvas({
               className="flex items-center gap-4 text-[11px] text-[#FAF8F6] shrink-0"
             >
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-[2px] bg-[#181414] border border-[#FAF8F6]" />
-                Depot
+                <span className="w-2.5 h-2.5 rounded-[2px] bg-[#0E0C0C] border border-[#FAF8F6]" />
+                Start (S)
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#991B1B] border border-[#FAF8F6]/70" />
-                Lokasi
+                <span className="w-2.5 h-2.5 rounded-full bg-[#991B1B] border border-[#EF4444]" />
+                Goal (E)
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-4 border-t-[2.5px] border-dashed border-[#6096C8]" />
-                Edge
+                Jalur Graph
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-4 border-t-[3px] border-[#DC2626]" />
-                Rute Optimal
+                Jalur Terdekat
               </span>
             </div>
 
@@ -1398,18 +1395,22 @@ function EdgeEditorPanel({
   );
 }
 
-function NodeEditorPanel({ node, onSave, onDelete, onClose }) {
+function NodeEditorPanel({
+  node,
+  isStartNode,
+  isEndNode,
+  onSetAsStart,
+  onSetAsEnd,
+  onSave,
+  onDelete,
+  onClose,
+}) {
   const [nameInput, setNameInput] = useState(node.name);
-  const [packagesInput, setPackagesInput] = useState(
-    String(node.packages ?? 0),
-  );
 
   const handleSubmit = (e) => {
     e.preventDefault();
     const trimmedName = nameInput.trim() || node.name;
-    const packages =
-      node.type === "depot" ? 0 : Math.max(1, parseInt(packagesInput, 10) || 1);
-    onSave({ name: trimmedName, packages });
+    onSave({ name: trimmedName });
   };
 
   return (
@@ -1418,9 +1419,7 @@ function NodeEditorPanel({ node, onSave, onDelete, onClose }) {
       className="absolute top-14 right-3.5 z-[1000] w-72 bg-[#141111] border border-[#332B2B] rounded-[4px] shadow-xl overflow-hidden"
     >
       <div className="px-3.5 py-2.5 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between">
-        <h3 className="text-xs font-bold text-[#F5F0EE]">
-          {node.type === "depot" ? "Detail Depot" : "Detail Lokasi"}
-        </h3>
+        <h3 className="text-xs font-bold text-[#F5F0EE]">Detail Titik</h3>
         <button
           type="button"
           onClick={onClose}
@@ -1433,6 +1432,32 @@ function NodeEditorPanel({ node, onSave, onDelete, onClose }) {
       <div className="p-3.5 space-y-3">
         <div className="font-mono text-[11px] text-[#B3A6A2] tabular-nums">
           {node.lat.toFixed(4)}, {node.lng.toFixed(4)}
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={onSetAsStart}
+            className={`h-7 px-2 rounded-[3px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+              isStartNode
+                ? "bg-[#991B1B] border-[#991B1B] text-[#FAF8F6]"
+                : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE]"
+            }`}
+          >
+            <Flag className="w-3 h-3" strokeWidth={1.75} />
+            {isStartNode ? "Titik Start" : "Set Start"}
+          </button>
+          <button
+            type="button"
+            onClick={onSetAsEnd}
+            className={`h-7 px-2 rounded-[3px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+              isEndNode
+                ? "bg-[#991B1B] border-[#991B1B] text-[#FAF8F6]"
+                : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE]"
+            }`}
+          >
+            <MapPin className="w-3 h-3" strokeWidth={1.75} />
+            {isEndNode ? "Titik Goal" : "Set Goal"}
+          </button>
         </div>
         <div>
           <label
@@ -1450,26 +1475,6 @@ function NodeEditorPanel({ node, onSave, onDelete, onClose }) {
             className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] text-xs text-[#F5F0EE] bg-[#1E1919]"
           />
         </div>
-        {node.type === "stop" && (
-          <div>
-            <label
-              htmlFor="edit-node-pkg"
-              className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
-            >
-              Jumlah Paket
-            </label>
-            <input
-              id="edit-node-pkg"
-              type="number"
-              min="1"
-              max="100"
-              required
-              value={packagesInput}
-              onChange={(e) => setPackagesInput(e.target.value)}
-              className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919]"
-            />
-          </div>
-        )}
         <div className="flex items-center justify-between pt-1.5 border-t border-[#332B2B]">
           <button
             type="button"
