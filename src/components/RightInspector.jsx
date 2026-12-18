@@ -11,11 +11,31 @@ import {
   TableProperties,
   Trash2,
 } from "lucide-react";
+import { formatDistanceKm, formatDurationMin } from "../utils/geo";
 
 const WEIGHT_CONTROLS = [
   { key: "w1", symbol: "w1", label: "Jarak", unit: "km" },
   { key: "w2", symbol: "w2", label: "Waktu", unit: "mnt" },
 ];
+
+const CRITERION_PRESETS = [
+  { id: "distance", label: "Jarak Terdekat", w1: 1.0, w2: 0.0 },
+  { id: "time", label: "Waktu Tercepat", w1: 0.0, w2: 1.0 },
+  { id: "balanced", label: "Seimbang", w1: 0.5, w2: 0.5 },
+];
+
+function formatCostByCriterion(cost, criterionMode) {
+  if (criterionMode === "distance") return formatDistanceKm(cost);
+  if (criterionMode === "time") return formatDurationMin(cost);
+  return Number(cost ?? 0).toFixed(2);
+}
+
+function formatCostNumber(cost, criterionMode) {
+  const val = Number(cost ?? 0);
+  if (criterionMode === "distance") return val.toFixed(2);
+  if (criterionMode === "time") return val.toFixed(1);
+  return val.toFixed(3);
+}
 
 const TABS = [
   { id: "summary", label: "Hasil & Metrik", icon: Activity },
@@ -26,6 +46,8 @@ const TABS = [
 export default function RightInspector({
   nodes = [],
   weights,
+  criterionMode = "distance",
+  onSelectCriterionPreset,
   onWeightChange,
   onResetWeights,
   startNodeId = null,
@@ -42,8 +64,11 @@ export default function RightInspector({
 }) {
   const totalWeight = (weights.w1 ?? 0) + (weights.w2 ?? 0);
   const isDefaultWeights =
-    Math.abs((weights.w1 ?? 0) - 0.6) < 0.001 &&
-    Math.abs((weights.w2 ?? 0) - 0.4) < 0.001;
+    Math.abs((weights.w1 ?? 0) - 1.0) < 0.001 &&
+    Math.abs((weights.w2 ?? 0) - 0.0) < 0.001;
+  const isBalancedPreset =
+    Math.abs((weights.w1 ?? 0) - 0.5) < 0.001 &&
+    Math.abs((weights.w2 ?? 0) - 0.5) < 0.001;
 
   const startNode = useMemo(
     () => (startNodeId ? nodes.find((n) => n.id === startNodeId) ?? null : null),
@@ -90,6 +115,39 @@ export default function RightInspector({
             </span>
           </div>
         </div>
+
+        {/* Criterion Preset Selector */}
+        {onSelectCriterionPreset && (
+          <div
+            role="group"
+            aria-label="Kriteria pencarian rute"
+            className="grid grid-cols-3 gap-1.5 mb-2.5"
+          >
+            {CRITERION_PRESETS.map((preset) => {
+              const isActive =
+                preset.id === "distance"
+                  ? criterionMode === "distance"
+                  : preset.id === "time"
+                    ? criterionMode === "time"
+                    : isBalancedPreset;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => onSelectCriterionPreset(preset.id)}
+                  aria-pressed={isActive}
+                  className={`h-7 px-2 rounded-[3px] border text-[11px] font-semibold transition-colors duration-150 cursor-pointer truncate ${
+                    isActive
+                      ? "bg-[#991B1B] border-[#DC2626] text-[#FAF8F6]"
+                      : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE] hover:border-[#574D4B]"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         <div className="space-y-2">
           {WEIGHT_CONTROLS.map(({ key, symbol, label, unit }) => {
@@ -150,8 +208,8 @@ export default function RightInspector({
             )}
           </div>
           <code className="block font-mono text-[11px] leading-snug text-[#F5F0EE] tabular-nums break-words">
-            Cost(u, v) = ({(weights.w1 ?? 0).toFixed(2)} × normJarak) + (
-            {(weights.w2 ?? 0).toFixed(2)} × normWaktu)
+            Cost(u, v) = ({(weights.w1 ?? 0).toFixed(2)} × jarak_km) + (
+            {(weights.w2 ?? 0).toFixed(2)} × waktu_menit)
           </code>
         </div>
 
@@ -315,7 +373,11 @@ export default function RightInspector({
           className="flex-1 overflow-y-auto px-4 py-3.5 bg-[#141111]"
         >
           {activeTab === "summary" && (
-            <SummaryTab ucsResult={ucsResult} isRouteStale={isRouteStale} />
+            <SummaryTab
+              ucsResult={ucsResult}
+              isRouteStale={isRouteStale}
+              criterionMode={criterionMode}
+            />
           )}
           {activeTab === "trace" && <TraceTab ucsResult={ucsResult} />}
           {activeTab === "benchmark" && (
@@ -333,9 +395,13 @@ export default function RightInspector({
 /* ============================================================================
  * TAB 1: HASIL & METRIK
  * ========================================================================== */
-function SummaryTab({ ucsResult, isRouteStale = false }) {
+function SummaryTab({
+  ucsResult,
+  isRouteStale = false,
+  criterionMode = "distance",
+}) {
   if (!ucsResult) {
-    return <SummaryEmptyState />;
+    return <SummaryEmptyState criterionMode={criterionMode} />;
   }
 
   if (!ucsResult.success) {
@@ -404,7 +470,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
                 {startState.nodeName}
               </div>
               <div className="font-mono text-[10px] text-[#B3A6A2] tabular-nums mt-0.5">
-                g(s) = 0.0000
+                g(s) = {formatCostByCriterion(0, criterionMode)}
               </div>
             </div>
 
@@ -420,7 +486,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
                 {endState.nodeName}
               </div>
               <div className="font-mono text-[10px] text-[#F87171] font-semibold tabular-nums mt-0.5">
-                g(goal) = {endState.cost.toFixed(4)}
+                g(goal) = {formatCostByCriterion(endState.cost, criterionMode)}
               </div>
             </div>
           </div>
@@ -477,16 +543,16 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
         <div className="grid grid-cols-2 divide-x divide-y divide-[#332B2B]">
           <MetricCell
             label="Total Cost"
-            value={route.totalCost.toFixed(4)}
+            value={formatCostByCriterion(route.totalCost, criterionMode)}
             accent
           />
           <MetricCell
             label="Total Jarak"
-            value={`${route.totalDistanceKm.toFixed(2)} km`}
+            value={formatDistanceKm(route.totalDistanceKm)}
           />
           <MetricCell
             label="Total Waktu"
-            value={`${route.totalDurationMin.toFixed(1)} mnt`}
+            value={formatDurationMin(route.totalDurationMin)}
           />
           <MetricCell
             label="Titik / Segmen"
@@ -496,7 +562,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
       </div>
 
       {/* Per-Segment Cost Breakdown */}
-      <SegmentCostTable route={route} />
+      <SegmentCostTable route={route} criterionMode={criterionMode} />
 
       {/* UCS Search Performance */}
       <div className="border border-[#7F1D1D] rounded-[4px] overflow-hidden bg-[#141111]">
@@ -555,7 +621,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
   );
 }
 
-function SegmentCostTable({ route }) {
+function SegmentCostTable({ route, criterionMode = "distance" }) {
   const nameById = new Map(route.pathNodes.map((n) => [n.id, n.name]));
 
   return (
@@ -611,7 +677,7 @@ function SegmentCostTable({ route }) {
                   {seg.durationMin.toFixed(1)}
                 </td>
                 <td className="px-2 py-1 font-mono text-right font-semibold">
-                  {seg.stepCost.toFixed(4)}
+                  {formatCostNumber(seg.stepCost, criterionMode)}
                 </td>
               </tr>
             ))}
@@ -628,7 +694,7 @@ function SegmentCostTable({ route }) {
                 {route.totalDurationMin.toFixed(1)}
               </td>
               <td className="px-2 py-1 font-mono text-right text-[#F87171]">
-                {route.totalCost.toFixed(4)}
+                {formatCostNumber(route.totalCost, criterionMode)}
               </td>
             </tr>
           </tfoot>
@@ -659,7 +725,18 @@ function MetricCell({ label, value, accent = false, emphasis = false }) {
   );
 }
 
-function SummaryEmptyState() {
+function SummaryEmptyState({ criterionMode = "distance" }) {
+  const costPlaceholder =
+    criterionMode === "distance"
+      ? "— km"
+      : criterionMode === "time"
+        ? "— mnt"
+        : "—";
+  const secondaryLabel =
+    criterionMode === "time" ? "Total Waktu" : "Total Jarak";
+  const secondaryPlaceholder =
+    criterionMode === "time" ? "— mnt" : "— km";
+
   return (
     <div className="space-y-3.5">
       <div className="p-3 rounded-[4px] bg-[#1E1919] border border-[#332B2B]">
@@ -681,8 +758,8 @@ function SummaryEmptyState() {
           Metrik yang Akan Dicatat
         </div>
         <div className="grid grid-cols-2 divide-x divide-y divide-[#332B2B] bg-[#141111]">
-          <MetricCell label="Total Cost" value="—" />
-          <MetricCell label="Total Jarak" value="— km" />
+          <MetricCell label="Total Cost" value={costPlaceholder} />
+          <MetricCell label={secondaryLabel} value={secondaryPlaceholder} />
           <MetricCell label="Closed List" value="—" />
           <MetricCell label="Max Open List" value="—" />
         </div>
@@ -820,7 +897,7 @@ function BenchmarkTab({ benchmarkHistory, onClearBenchmark }) {
                     {row.scenarioName}
                   </td>
                   <td className="py-1.5 px-2 text-right">
-                    {row.totalDistanceKm.toFixed(1)}
+                    {row.totalDistanceKm.toFixed(2)}
                   </td>
                   <td className="py-1.5 px-2 text-right font-semibold">
                     {row.expandedNodes.toLocaleString("id-ID")}

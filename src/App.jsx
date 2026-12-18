@@ -6,12 +6,15 @@ import { PRESETS } from "./data/presets";
 import {
   createEdgeId,
   estimateDurationMin,
-  haversineDistanceKm,
+  estimateRoadDistanceKm,
+  formatDistanceKm,
+  formatDurationMin,
+  getCriterionMode,
 } from "./utils/geo";
 import { fetchRoadSegment } from "./utils/roadRouting";
 import { runShortestPathUCS } from "./algorithms/ucsAlgorithm";
 
-const DEFAULT_WEIGHTS = { w1: 0.6, w2: 0.4 };
+const DEFAULT_WEIGHTS = { w1: 1.0, w2: 0.0 };
 
 export default function App() {
   const [nodes, setNodes] = useState(() =>
@@ -153,10 +156,23 @@ export default function App() {
     markRouteStale();
   };
 
+  const handleSelectCriterionPreset = (mode) => {
+    if (mode === "distance") {
+      setWeights({ w1: 1.0, w2: 0.0 });
+    } else if (mode === "time") {
+      setWeights({ w1: 0.0, w2: 1.0 });
+    } else {
+      setWeights({ w1: 0.5, w2: 0.5 });
+    }
+    markRouteStale();
+  };
+
   const handleResetWeights = () => {
     setWeights(DEFAULT_WEIGHTS);
     markRouteStale();
   };
+
+  const criterionMode = getCriterionMode(weights);
 
   const handleStartNodeChange = (nextId) => {
     const resolvedId = nextId || null;
@@ -337,9 +353,11 @@ export default function App() {
     const toNode = nodes.find((n) => n.id === toId);
     if (!fromNode || !toNode) return;
 
-    const distanceKm = Math.max(
-      0.1,
-      haversineDistanceKm(fromNode.lat, fromNode.lng, toNode.lat, toNode.lng),
+    const distanceKm = estimateRoadDistanceKm(
+      fromNode.lat,
+      fromNode.lng,
+      toNode.lat,
+      toNode.lng,
     );
     const durationMin = estimateDurationMin(distanceKm);
 
@@ -358,19 +376,26 @@ export default function App() {
     setSelectedEdgeId(newEdge.id);
     setActivePreset(null);
     markRouteStale();
+
+    if (!followRoads) {
+      setStatusNotice(
+        `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat (${formatDistanceKm(distanceKm)}, ${formatDurationMin(durationMin)}).`,
+      );
+      return;
+    }
+
     setStatusNotice(
-      `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat (${distanceKm.toFixed(2)} km). Menyesuaikan ruas jalan...`,
+      `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat (${formatDistanceKm(distanceKm)}). Menyesuaikan ruas jalan OSRM...`,
     );
 
     fetchRoadSegment(fromNode, toNode).then((road) => {
       if (!road) {
         setStatusNotice(
-          `Jalur ${fromNode.name} ↔ ${toNode.name} memakai estimasi garis lurus (${distanceKm.toFixed(2)} km, ${durationMin.toFixed(1)} mnt).`,
+          `Jalur ${fromNode.name} ↔ ${toNode.name} memakai estimasi kelokan jalan (${formatDistanceKm(distanceKm)}, ${formatDurationMin(durationMin)}).`,
         );
         return;
       }
 
-      const roadDurationMin = estimateDurationMin(road.distanceKm);
       setEdges((currEdges) =>
         currEdges.map((edge) => {
           if (edge.id !== edgeId) return edge;
@@ -382,15 +407,56 @@ export default function App() {
               ? {}
               : {
                   distanceKm: road.distanceKm,
-                  durationMin: roadDurationMin,
+                  durationMin: road.durationMin,
                 }),
           };
         }),
       );
       setStatusNotice(
-        `Jalur ${fromNode.name} ↔ ${toNode.name} disesuaikan ke jalan raya (${road.distanceKm.toFixed(2)} km, ${roadDurationMin.toFixed(1)} mnt).`,
+        `Jalur ${fromNode.name} ↔ ${toNode.name} disesuaikan ke jalan raya (${formatDistanceKm(road.distanceKm)}, ${formatDurationMin(road.durationMin)}).`,
       );
     });
+  };
+
+  const handleRecalculateEdge = async (edgeId) => {
+    const targetEdge = edges.find((e) => e.id === edgeId);
+    if (!targetEdge) return null;
+    const fromNode = nodes.find((n) => n.id === targetEdge.from);
+    const toNode = nodes.find((n) => n.id === targetEdge.to);
+    if (!fromNode || !toNode) return null;
+
+    const fallbackDist = estimateRoadDistanceKm(
+      fromNode.lat,
+      fromNode.lng,
+      toNode.lat,
+      toNode.lng,
+    );
+    const fallbackDur = estimateDurationMin(fallbackDist);
+
+    if (followRoads) {
+      const road = await fetchRoadSegment(fromNode, toNode);
+      if (road) {
+        const updates = {
+          distanceKm: road.distanceKm,
+          durationMin: road.durationMin,
+          geometry: road.geometry,
+          isRoadSnapped: true,
+          isManual: false,
+        };
+        handleUpdateEdge(edgeId, updates);
+        return updates;
+      }
+    }
+
+    const updates = {
+      distanceKm: fallbackDist,
+      durationMin: fallbackDur,
+      geometry: followRoads ? targetEdge.geometry : null,
+      isRoadSnapped: false,
+      isManual: false,
+    };
+    handleUpdateEdge(edgeId, updates);
+    return updates;
   };
 
   const handleUpdateEdge = (edgeId, updates) => {
@@ -568,15 +634,19 @@ export default function App() {
           onDeleteNode={handleDeleteNode}
           onConnectNodes={handleConnectNodes}
           onUpdateEdge={handleUpdateEdge}
+          onRecalculateEdge={handleRecalculateEdge}
           onDeleteEdge={handleDeleteEdge}
           selectedEdgeId={selectedEdgeId}
           onSelectEdge={setSelectedEdgeId}
+          criterionMode={criterionMode}
         />
 
         {inspectorOpen && (
           <RightInspector
             nodes={nodes}
             weights={weights}
+            criterionMode={criterionMode}
+            onSelectCriterionPreset={handleSelectCriterionPreset}
             onWeightChange={handleWeightChange}
             onResetWeights={handleResetWeights}
             startNodeId={startNodeId}

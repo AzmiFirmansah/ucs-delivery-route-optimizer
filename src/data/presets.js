@@ -1,44 +1,47 @@
 import {
   createEdgeId,
+  DEFAULT_ROAD_TORTUOSITY_FACTOR,
   estimateDurationMin,
   haversineDistanceKm,
 } from "../utils/geo.js";
 import { PRESET_ROAD_GEOMETRIES } from "./presetRoadGeometries.js";
 
 /**
- * Helper untuk membentuk edge dengan geometri ruas jalan raya asli (pre-baked offline)
- * dan fallback jarak Haversine + faktor jalan kota realistis.
- * trafficMultiplier > 1 menandakan ruas jalan lebih padat (waktu tempuh lebih lama).
+ * Helper untuk membentuk edge dengan geometri ruas jalan raya asli (pre-baked dari OSRM)
+ * dan fallback jarak Haversine + faktor kelokan jalan kota realistis (1.30x).
+ * trafficMultiplier > 1 menandakan ruas jalan lebih padat saat fallback offline.
  */
 function buildPresetEdges(presetKey, nodes, connections) {
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
   const roadMap = PRESET_ROAD_GEOMETRIES[presetKey] ?? {};
 
-  return connections.map(([fromId, toId, roadFactor = 1.18, trafficMultiplier = 1.0]) => {
-    const a = nodeMap.get(fromId);
-    const b = nodeMap.get(toId);
-    const id = createEdgeId(fromId, toId);
-    const bakedRoad = roadMap[id];
+  return connections.map(
+    ([fromId, toId, roadFactor = DEFAULT_ROAD_TORTUOSITY_FACTOR, trafficMultiplier = 1.0]) => {
+      const a = nodeMap.get(fromId);
+      const b = nodeMap.get(toId);
+      const id = createEdgeId(fromId, toId);
+      const bakedRoad = roadMap[id];
 
-    const straightKm = haversineDistanceKm(a.lat, a.lng, b.lat, b.lng);
-    const distanceKm = bakedRoad?.distanceKm
-      ? Number(bakedRoad.distanceKm.toFixed(2))
-      : Number((straightKm * roadFactor).toFixed(2));
-    const durationMin = Number(
-      (estimateDurationMin(distanceKm) * trafficMultiplier).toFixed(1)
-    );
+      const straightKm = haversineDistanceKm(a.lat, a.lng, b.lat, b.lng);
+      const distanceKm = bakedRoad?.distanceKm
+        ? Number(bakedRoad.distanceKm.toFixed(2))
+        : Number((straightKm * Math.max(1.25, roadFactor)).toFixed(2));
+      const durationMin = bakedRoad?.durationMin
+        ? Number(bakedRoad.durationMin.toFixed(1))
+        : Number((estimateDurationMin(distanceKm) * trafficMultiplier).toFixed(1));
 
-    return {
-      id,
-      from: fromId,
-      to: toId,
-      distanceKm,
-      durationMin,
-      isManual: false,
-      geometry: bakedRoad?.geometry ?? null,
-      isRoadSnapped: Boolean(bakedRoad?.geometry),
-    };
-  });
+      return {
+        id,
+        from: fromId,
+        to: toId,
+        distanceKm,
+        durationMin,
+        isManual: false,
+        geometry: bakedRoad?.geometry ?? null,
+        isRoadSnapped: Boolean(bakedRoad?.geometry),
+      };
+    },
+  );
 }
 
 // ============================================================================

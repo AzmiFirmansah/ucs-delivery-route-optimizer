@@ -3,36 +3,17 @@ import { MinHeap } from "./minHeap.js";
 const INITIAL_TRACE_LIMIT = 50;
 
 /**
- * Menghitung nilai maksimum untuk normalisasi parameter Composite Cost Function
- * pada studi kasus pencarian jalur terdekat (Jarak + Waktu Tempuh).
- */
-export function computeNormalization(edges) {
-  let maxDistanceKm = 1;
-  let maxDurationMin = 1;
-
-  for (const edge of edges) {
-    if (edge.distanceKm > maxDistanceKm) maxDistanceKm = edge.distanceKm;
-    if (edge.durationMin > maxDurationMin) maxDurationMin = edge.durationMin;
-  }
-
-  return {
-    maxDistanceKm,
-    maxDurationMin,
-  };
-}
-
-/**
  * Menghitung Composite Cost non-negatif untuk edge (u -> v):
- * Cost(u, v) = (w1 * normJarak) + (w2 * normWaktu)
+ * Cost(u, v) = (w1 * jarak_km) + (w2 * waktu_menit)
  */
-export function computeEdgeCost(edge, normalization, weights) {
-  const normJarak = Math.max(0, edge.distanceKm) / normalization.maxDistanceKm;
-  const normWaktu = Math.max(0, edge.durationMin) / normalization.maxDurationMin;
+export function computeEdgeCost(edge, weights) {
+  const distanceKm = Math.max(0, edge.distanceKm ?? 0);
+  const durationMin = Math.max(0, edge.durationMin ?? 0);
 
   const w1 = Math.max(0, weights.w1 ?? 0);
   const w2 = Math.max(0, weights.w2 ?? 0);
 
-  return w1 * normJarak + w2 * normWaktu;
+  return w1 * distanceKm + w2 * durationMin;
 }
 
 /**
@@ -44,7 +25,6 @@ function buildStepByStepFrames({
   endNode,
   nodeMap,
   adjacency,
-  normalization,
   weights,
 }) {
   const openQueue = new MinHeap((a, b) => a.cost - b.cost);
@@ -75,7 +55,7 @@ function buildStepByStepFrames({
       const neighbors = adjacency.get(current.nodeId) ?? [];
       for (const { to, edge } of neighbors) {
         const targetNode = nodeMap.get(to);
-        const stepCost = computeEdgeCost(edge, normalization, weights);
+        const stepCost = computeEdgeCost(edge, weights);
         const nextCost = current.cost + stepCost;
 
         if (closedSet.has(to)) {
@@ -232,7 +212,6 @@ export function runShortestPathUCS({
   const startTime = performance.now();
 
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-  const normalization = computeNormalization(edges);
 
   // Bangun adjacency list tak berarah
   const adjacency = new Map(nodes.map((n) => [n.id, []]));
@@ -314,7 +293,7 @@ export function runShortestPathUCS({
         continue;
       }
 
-      const stepCost = computeEdgeCost(edge, normalization, weights);
+      const stepCost = computeEdgeCost(edge, weights);
       const nextCost = current.cost + stepCost;
 
       const knownBest = bestCostByNode.get(to);
@@ -406,7 +385,6 @@ export function runShortestPathUCS({
     endNode,
     nodeMap,
     adjacency,
-    normalization,
     weights,
   });
 
@@ -442,6 +420,5 @@ export function runShortestPathUCS({
     },
     traceLogs,
     playbackFrames,
-    normalization,
   };
 }

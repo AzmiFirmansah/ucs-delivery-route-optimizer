@@ -34,7 +34,9 @@ import { DEFAULT_MAP_CENTER, DEFAULT_MAP_ZOOM } from "../data/presets";
 import {
   createEdgeId,
   estimateDurationMin,
-  haversineDistanceKm,
+  estimateRoadDistanceKm,
+  formatDistanceKm,
+  formatDurationMin,
 } from "../utils/geo";
 import { getEdgePolyline } from "../utils/roadRouting";
 
@@ -303,9 +305,11 @@ export default function MapCanvas({
   onDeleteNode,
   onConnectNodes,
   onUpdateEdge,
+  onRecalculateEdge,
   onDeleteEdge,
   selectedEdgeId,
   onSelectEdge,
+  criterionMode = "distance",
 }) {
   const [pendingNodeCoord, setPendingNodeCoord] = useState(null);
   const [newNodeName, setNewNodeName] = useState("");
@@ -530,9 +534,20 @@ export default function MapCanvas({
             const isMutedBackgroundEdge =
               Boolean(optimalRoute) && !isOptimal && !isSelected;
 
+            const edgeLabelText =
+              criterionMode === "distance"
+                ? formatDistanceKm(edge.distanceKm)
+                : criterionMode === "time"
+                  ? formatDurationMin(edge.durationMin)
+                  : `${formatDistanceKm(edge.distanceKm)} · ${formatDurationMin(edge.durationMin)}${
+                      routeCosts
+                        ? ` · C ${routeCosts.map((c) => c.toFixed(2)).join(" + ")}`
+                        : ""
+                    }`;
+
             return (
               <Fragment
-                key={`${edge.id}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
+                key={`${edge.id}-${criterionMode}-${edge.distanceKm}-${edge.durationMin}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
               >
                 {!isOptimal && (
                   <Polyline
@@ -602,10 +617,7 @@ export default function MapCanvas({
                       direction="center"
                       className={tooltipClass}
                     >
-                      {edge.distanceKm.toFixed(1)} km ·{" "}
-                      {edge.durationMin.toFixed(0)} mnt
-                      {routeCosts &&
-                        ` · C ${routeCosts.map((c) => c.toFixed(3)).join(" + ")}`}
+                      {edgeLabelText}
                     </Tooltip>
                   )}
                 </Polyline>
@@ -1067,6 +1079,12 @@ export default function MapCanvas({
             edge={selectedEdge}
             fromNode={nodeMap.get(selectedEdge.from)}
             toNode={nodeMap.get(selectedEdge.to)}
+            followRoads={followRoads}
+            onRecalculate={
+              onRecalculateEdge
+                ? () => onRecalculateEdge(selectedEdge.id)
+                : null
+            }
             onSave={(updates, shouldClose = true) => {
               onUpdateEdge(selectedEdge.id, updates);
               if (shouldClose) {
@@ -1290,6 +1308,8 @@ function EdgeEditorPanel({
   edge,
   fromNode,
   toNode,
+  followRoads = true,
+  onRecalculate,
   onSave,
   onDelete,
   onClose,
@@ -1297,6 +1317,7 @@ function EdgeEditorPanel({
   const [distanceInput, setDistanceInput] = useState(String(edge.distanceKm));
   const [durationInput, setDurationInput] = useState(String(edge.durationMin));
   const [isDirty, setIsDirty] = useState(false);
+  const [isRecalculating, setIsRecalculating] = useState(false);
 
   useEffect(() => {
     if (!isDirty) {
@@ -1320,11 +1341,27 @@ function EdgeEditorPanel({
     onSave({ distanceKm: dist, durationMin: dur, isManual: true }, true);
   };
 
-  const handleRecalculate = () => {
+  const handleRecalculate = async () => {
     if (!fromNode || !toNode) return;
-    const distanceKm = Math.max(
-      0.1,
-      haversineDistanceKm(fromNode.lat, fromNode.lng, toNode.lat, toNode.lng),
+    if (onRecalculate) {
+      setIsRecalculating(true);
+      try {
+        const updates = await onRecalculate();
+        if (updates) {
+          setDistanceInput(String(updates.distanceKm));
+          setDurationInput(String(updates.durationMin));
+          setIsDirty(false);
+        }
+      } finally {
+        setIsRecalculating(false);
+      }
+      return;
+    }
+    const distanceKm = estimateRoadDistanceKm(
+      fromNode.lat,
+      fromNode.lng,
+      toNode.lat,
+      toNode.lng,
     );
     const durationMin = estimateDurationMin(distanceKm);
     setDistanceInput(String(distanceKm));
@@ -1404,10 +1441,18 @@ function EdgeEditorPanel({
         <button
           type="button"
           onClick={handleRecalculate}
-          className="w-full h-7 px-2.5 rounded-[3px] border border-[#332B2B] bg-[#1E1919] hover:bg-[#282222] text-[11px] font-medium text-[#F5F0EE] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          disabled={isRecalculating}
+          className="w-full h-7 px-2.5 rounded-[3px] border border-[#332B2B] bg-[#1E1919] hover:bg-[#282222] disabled:opacity-50 text-[11px] font-medium text-[#F5F0EE] inline-flex items-center justify-center gap-1.5 cursor-pointer"
         >
-          <RotateCcw className="w-3 h-3" strokeWidth={1.75} />
-          Hitung Ulang Haversine (35 km/jam)
+          <RotateCcw
+            className={`w-3 h-3 ${isRecalculating ? "animate-spin" : ""}`}
+            strokeWidth={1.75}
+          />
+          {isRecalculating
+            ? "Menghitung ulang..."
+            : followRoads
+              ? "Hitung Ulang Rute Jalan (OSRM)"
+              : "Hitung Ulang Estimasi Jalan (35 km/jam)"}
         </button>
 
         <div className="flex items-center justify-between pt-1.5 border-t border-[#332B2B]">
