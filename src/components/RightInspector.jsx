@@ -1,9 +1,11 @@
-import { Fragment, useMemo } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowLeftRight,
   ArrowRight,
+  ChevronDown,
+  ChevronUp,
   Flag,
   ListTree,
   MapPinCheck,
@@ -79,15 +81,76 @@ export default function RightInspector({
     [nodes, endNodeId],
   );
 
+  const asideRef = useRef(null);
+  const topSectionRef = useRef(null);
+  const [topHeightPx, setTopHeightPx] = useState(null);
+  const [isDraggingSplitter, setIsDraggingSplitter] = useState(false);
+
+  const isTopCollapsed = topHeightPx !== null && topHeightPx <= 4;
+
+  const handleSplitterPointerDown = (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const asideEl = asideRef.current;
+    const topEl = topSectionRef.current;
+    if (!asideEl || !topEl) return;
+
+    const startY = e.clientY;
+    const startHeight = topEl.getBoundingClientRect().height;
+    const maxAllowed = Math.max(220, asideEl.getBoundingClientRect().height - 180);
+    setIsDraggingSplitter(true);
+
+    const handlePointerMove = (moveEvent) => {
+      const deltaY = moveEvent.clientY - startY;
+      const rawNext = startHeight + deltaY;
+      if (rawNext <= 36) {
+        setTopHeightPx(0);
+      } else {
+        setTopHeightPx(Math.min(maxAllowed, Math.round(rawNext)));
+      }
+    };
+
+    const handlePointerUp = () => {
+      setIsDraggingSplitter(false);
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+    };
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+  };
+
+  const handleToggleTopCollapse = () => {
+    setTopHeightPx((prev) => (prev !== null && prev <= 4 ? null : 0));
+  };
+
+  useEffect(() => {
+    if (!isDraggingSplitter) return undefined;
+    const prevCursor = document.body.style.cursor;
+    document.body.style.cursor = "ns-resize";
+    return () => {
+      document.body.style.cursor = prevCursor;
+    };
+  }, [isDraggingSplitter]);
+
   return (
     <aside
+      ref={asideRef}
       aria-label="Inspektor Bobot dan Analisis UCS"
-      className="w-[430px] shrink-0 h-full bg-[#141111] border-l border-[#332B2B] flex flex-col select-none"
+      className="w-[430px] shrink-0 h-full bg-[#141111] border-l border-[#332B2B] flex flex-col select-none overflow-hidden"
     >
       {/* Top Section: Composite Cost Weights & Start/Goal State */}
       <section
+        ref={topSectionRef}
         aria-labelledby="section-weights"
-        className="px-4 py-3.5 border-b border-[#332B2B] shrink-0"
+        style={
+          topHeightPx !== null
+            ? { height: `${topHeightPx}px` }
+            : undefined
+        }
+        className={`shrink-0 overflow-y-auto ${
+          isTopCollapsed ? "px-4 py-0 overflow-hidden" : "px-4 py-3.5"
+        }`}
       >
         <div className="flex items-center justify-between mb-2.5">
           <h2
@@ -317,6 +380,51 @@ export default function RightInspector({
           </div>
         </fieldset>
       </section>
+
+      {/* Draggable Vertical Splitter + Quick Collapse */}
+      <div
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Tarik ke atas atau ke bawah untuk mengubah tinggi panel bobot dan hasil metrik"
+        title="Tarik ke atas/bawah untuk atur tinggi panel (klik dua kali untuk reset)"
+        onPointerDown={handleSplitterPointerDown}
+        onDoubleClick={() => setTopHeightPx(null)}
+        className={`h-3 shrink-0 border-y border-[#332B2B] flex items-center justify-between px-3 cursor-ns-resize transition-colors ${
+          isDraggingSplitter
+            ? "bg-[#2D1415] border-[#7F1D1D]"
+            : "bg-[#1A1515] hover:bg-[#231C1C]"
+        }`}
+      >
+        <span className="text-[10px] font-medium text-[#8C7E7A] pointer-events-none">
+          {isTopCollapsed ? "Bobot tersembunyi" : "Tarik atas/bawah"}
+        </span>
+        <span
+          aria-hidden="true"
+          className={`w-10 h-1 rounded-full transition-colors ${
+            isDraggingSplitter ? "bg-[#F87171]" : "bg-[#4A3F3D]"
+          }`}
+        />
+        <button
+          type="button"
+          onPointerDown={(e) => e.stopPropagation()}
+          onClick={handleToggleTopCollapse}
+          title={
+            isTopCollapsed
+              ? "Tampilkan kembali panel bobot"
+              : "Tarik ke atas / sembunyikan panel bobot"
+          }
+          aria-label={
+            isTopCollapsed ? "Tampilkan panel bobot" : "Sembunyikan panel bobot"
+          }
+          className="h-4 px-1 rounded-[2px] text-[#B3A6A2] hover:text-[#F5F0EE] hover:bg-[#332B2B] inline-flex items-center gap-0.5 text-[10px] cursor-pointer"
+        >
+          {isTopCollapsed ? (
+            <ChevronDown className="w-3 h-3" strokeWidth={2} />
+          ) : (
+            <ChevronUp className="w-3 h-3" strokeWidth={2} />
+          )}
+        </button>
+      </div>
 
       {/* Bottom Section: Tabbed Ledger */}
       <div className="flex-1 flex flex-col min-h-0">
