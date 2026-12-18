@@ -57,8 +57,18 @@ const MAP_MODES = [
   },
 ];
 
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 function createNodeIcon({
   badgeText,
+  nodeName,
   stepOrder,
   isStartNode,
   isEndNode,
@@ -142,6 +152,31 @@ function createNodeIcon({
       ">${stepOrder}</span>`
     : "";
 
+  const safeName = escapeHtml(nodeName);
+  const nameTopPx = size + (roleTagText ? 11 : 4);
+  const isHighlightedNode = isStartNode || isEndNode || isOnOptimalPath;
+  const nameBorderColor = isHighlightedNode ? "#BFDBFE" : "#93C5FD";
+  const nameLabelHtml = safeName
+    ? `<div style="
+        position:absolute;
+        top:${nameTopPx}px;
+        left:50%;
+        transform:translateX(-50%);
+        padding:2px 6px;
+        border-radius:3px;
+        background:#2563EB;
+        border:1.5px solid ${nameBorderColor};
+        color:#FFFFFF;
+        font-family:'Public Sans', system-ui, sans-serif;
+        font-size:10px;
+        font-weight:700;
+        line-height:1.2;
+        white-space:nowrap;
+        pointer-events:none;
+        box-shadow:0 2px 6px rgba(0,0,0,0.6);
+      ">${safeName}</div>`
+    : "";
+
   return L.divIcon({
     className: "",
     iconSize: [size, size],
@@ -165,6 +200,7 @@ function createNodeIcon({
       ">${badgeText}</div>
       ${orderBadgeHtml}
       ${roleBadgeHtml}
+      ${nameLabelHtml}
     </div>`,
   });
 }
@@ -694,7 +730,7 @@ export default function MapCanvas({
 
             return (
               <Marker
-                key={`${node.id}-${stepOrder ?? "none"}-${isStartNode ? "s" : ""}-${isEndNode ? "e" : ""}-${isOnOptimalPath ? "opt" : "bg"}-${isActiveSearchNode ? "scan" : "idle"}`}
+                key={`${node.id}-${node.name}-${stepOrder ?? "none"}-${isStartNode ? "s" : ""}-${isEndNode ? "e" : ""}-${isOnOptimalPath ? "opt" : "bg"}-${isActiveSearchNode ? "scan" : "idle"}`}
                 position={[node.lat, node.lng]}
                 zIndexOffset={
                   isActiveSearchNode
@@ -707,6 +743,7 @@ export default function MapCanvas({
                 }
                 icon={createNodeIcon({
                   badgeText,
+                  nodeName: node.name,
                   stepOrder,
                   isStartNode,
                   isEndNode,
