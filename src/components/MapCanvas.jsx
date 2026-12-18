@@ -325,10 +325,6 @@ export default function MapCanvas({
     return map;
   }, [nodes]);
 
-  const isTimeMetric = ucsResult?.costMetric === "time";
-  const metricUnit = isTimeMetric ? "mnt" : "km";
-  const metricDecimals = isTimeMetric ? 1 : 2;
-
   const isExploringPlayback = Boolean(activeFrame && !activeFrame.isGoal);
   const optimalRoute =
     ucsResult?.success && !isExploringPlayback ? ucsResult.route : null;
@@ -608,6 +604,8 @@ export default function MapCanvas({
                     >
                       {edge.distanceKm.toFixed(1)} km ·{" "}
                       {edge.durationMin.toFixed(0)} mnt
+                      {routeCosts &&
+                        ` · C ${routeCosts.map((c) => c.toFixed(3)).join(" + ")}`}
                     </Tooltip>
                   )}
                 </Polyline>
@@ -891,7 +889,7 @@ export default function MapCanvas({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <span className="font-mono text-[11px] font-bold text-[#F87171] tabular-nums">
-                  {activeFrame.cumulativeCost.toFixed(metricDecimals)} {metricUnit}
+                  C {activeFrame.cumulativeCost.toFixed(4)}
                 </span>
                 <button
                   type="button"
@@ -947,8 +945,8 @@ export default function MapCanvas({
                           </span>
                           <div className="flex items-center gap-1.5 shrink-0 font-mono text-[10px] tabular-nums">
                             <span className="text-[#B3A6A2]">
-                              +{nb.stepCost.toFixed(metricDecimals)} ={" "}
-                              {nb.nextCost.toFixed(metricDecimals)} {metricUnit}
+                              +{nb.stepCost.toFixed(2)} ={" "}
+                              {nb.nextCost.toFixed(2)}
                             </span>
                             <span
                               className={`px-1.5 py-0.5 rounded-[2px] font-sans font-semibold ${badge.cls}`}
@@ -988,7 +986,7 @@ export default function MapCanvas({
                               idx === 0 ? "text-[#FCA5A5]" : "text-[#F5F0EE]"
                             }
                           >
-                            {item.cost.toFixed(metricDecimals)} {metricUnit}
+                            {item.cost.toFixed(3)}
                           </span>
                         </div>
                       </div>

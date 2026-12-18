@@ -4,31 +4,17 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   ArrowRight,
-  Clock,
   Flag,
   ListTree,
   MapPinCheck,
-  Route,
   SlidersHorizontal,
   TableProperties,
   Trash2,
 } from "lucide-react";
 
-const COST_METRIC_OPTIONS = [
-  {
-    id: "distance",
-    label: "Jarak Terdekat",
-    unit: "km",
-    formula: "Cost(u, v) = Jarak(u, v) dalam km",
-    icon: Route,
-  },
-  {
-    id: "time",
-    label: "Waktu Tercepat",
-    unit: "mnt",
-    formula: "Cost(u, v) = Waktu(u, v) dalam menit",
-    icon: Clock,
-  },
+const WEIGHT_CONTROLS = [
+  { key: "w1", symbol: "w1", label: "Jarak", unit: "km" },
+  { key: "w2", symbol: "w2", label: "Waktu", unit: "mnt" },
 ];
 
 const TABS = [
@@ -39,8 +25,9 @@ const TABS = [
 
 export default function RightInspector({
   nodes = [],
-  costMetric = "distance",
-  onCostMetricChange,
+  weights,
+  onWeightChange,
+  onResetWeights,
   startNodeId = null,
   endNodeId = null,
   onStartNodeChange,
@@ -53,9 +40,10 @@ export default function RightInspector({
   benchmarkHistory = [],
   onClearBenchmark,
 }) {
-  const activeMetricOption =
-    COST_METRIC_OPTIONS.find((opt) => opt.id === costMetric) ??
-    COST_METRIC_OPTIONS[0];
+  const totalWeight = (weights.w1 ?? 0) + (weights.w2 ?? 0);
+  const isDefaultWeights =
+    Math.abs((weights.w1 ?? 0) - 0.6) < 0.001 &&
+    Math.abs((weights.w2 ?? 0) - 0.4) < 0.001;
 
   const startNode = useMemo(
     () => (startNodeId ? nodes.find((n) => n.id === startNodeId) ?? null : null),
@@ -68,70 +56,92 @@ export default function RightInspector({
 
   return (
     <aside
-      aria-label="Inspektor Kriteria dan Analisis UCS"
+      aria-label="Inspektor Bobot dan Analisis UCS"
       className="w-[430px] shrink-0 h-full bg-[#141111] border-l border-[#332B2B] flex flex-col select-none"
     >
-      {/* Top Section: Cost Metric (Jarak vs Waktu) & Start/Goal State */}
+      {/* Top Section: Composite Cost Weights & Start/Goal State */}
       <section
-        aria-labelledby="section-cost-metric"
+        aria-labelledby="section-weights"
         className="px-4 py-3.5 border-b border-[#332B2B] shrink-0"
       >
-        <div className="flex items-center justify-between mb-2">
+        <div className="flex items-center justify-between mb-2.5">
           <h2
-            id="section-cost-metric"
+            id="section-weights"
             className="text-xs font-bold text-[#F5F0EE] flex items-center gap-1.5"
           >
             <SlidersHorizontal
               className="w-3.5 h-3.5 text-[#F87171]"
               strokeWidth={1.75}
             />
-            Kriteria Jalur Optimal
+            Bobot Jalur Terdekat
           </h2>
-          <span className="font-mono text-[10px] text-[#FCA5A5]">
-            Satuan: {activeMetricOption.unit}
-          </span>
+          <div className="flex items-center gap-2.5">
+            {!isDefaultWeights && onResetWeights && (
+              <button
+                type="button"
+                onClick={onResetWeights}
+                className="text-[11px] font-semibold text-[#FCA5A5] hover:text-[#FECACA] cursor-pointer"
+              >
+                Default
+              </button>
+            )}
+            <span className="font-mono text-[11px] text-[#B3A6A2] tabular-nums">
+              Σ = {totalWeight.toFixed(2)}
+            </span>
+          </div>
         </div>
 
-        <div
-          role="radiogroup"
-          aria-label="Pilih kriteria biaya UCS"
-          className="grid grid-cols-2 rounded-[3px] border border-[#332B2B] overflow-hidden"
-        >
-          {COST_METRIC_OPTIONS.map((opt, idx) => {
-            const Icon = opt.icon;
-            const isActive = costMetric === opt.id;
+        <div className="space-y-2">
+          {WEIGHT_CONTROLS.map(({ key, symbol, label, unit }) => {
+            const val = weights[key] ?? 0;
             return (
-              <button
-                key={opt.id}
-                type="button"
-                role="radio"
-                aria-checked={isActive}
-                onClick={() => onCostMetricChange?.(opt.id)}
-                className={`h-8 px-2.5 text-[11px] inline-flex items-center justify-center gap-1.5 transition-colors duration-150 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#EF4444] ${
-                  isActive
-                    ? "bg-[#991B1B] text-[#FAF8F6] font-semibold"
-                    : "bg-[#1E1919] text-[#B3A6A2] hover:bg-[#282222] hover:text-[#F5F0EE] font-medium"
-                } ${idx === 0 ? "border-r border-[#332B2B]" : ""}`}
+              <div
+                key={key}
+                className="grid grid-cols-[124px_1fr_40px] items-center gap-2.5"
               >
-                <Icon className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
-                <span>{opt.label}</span>
-                <span
-                  className={`font-mono text-[10px] ${
-                    isActive ? "text-[#FECACA]" : "text-[#8C7E7A]"
-                  }`}
+                <label
+                  htmlFor={`slider-${key}`}
+                  className="text-xs text-[#F5F0EE] flex items-center gap-1.5 truncate"
                 >
-                  ({opt.unit})
+                  <span className="font-mono text-[11px] font-semibold text-[#FCA5A5] w-5 shrink-0">
+                    {symbol}
+                  </span>
+                  <span className="font-medium truncate">{label}</span>
+                  <span className="font-mono text-[10px] text-[#B3A6A2]">
+                    ({unit})
+                  </span>
+                </label>
+                <input
+                  id={`slider-${key}`}
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  value={val}
+                  onChange={(e) =>
+                    onWeightChange(key, parseFloat(e.target.value))
+                  }
+                  className="weight-slider w-full block"
+                />
+                <span className="font-mono text-xs font-semibold text-[#F5F0EE] tabular-nums text-right">
+                  {val.toFixed(2)}
                 </span>
-              </button>
+              </div>
             );
           })}
         </div>
 
+        {totalWeight <= 0 && (
+          <p className="mt-2 px-2.5 py-1.5 rounded-[3px] bg-[#2D1415] border border-[#7F1D1D] text-[11px] text-[#FCA5A5]">
+            Minimal satu bobot harus lebih besar dari 0.00 agar biaya edge valid.
+          </p>
+        )}
+
         {/* Active Cost Formula Strip */}
-        <div className="mt-2.5 px-2.5 py-2 rounded-[3px] bg-[#1E1919] border border-[#332B2B]">
+        <div className="mt-3 px-2.5 py-2 rounded-[3px] bg-[#1E1919] border border-[#332B2B]">
           <div className="flex items-center justify-between gap-2 mb-0.5">
             <span className="text-[10px] font-semibold text-[#B3A6A2]">
-              Fungsi Biaya per Edge
+              Rumus Biaya per Edge
             </span>
             {isRouteStale && (
               <span className="text-[10px] font-semibold text-[#FCA5A5]">
@@ -139,8 +149,9 @@ export default function RightInspector({
               </span>
             )}
           </div>
-          <code className="block font-mono text-[11px] leading-snug text-[#F5F0EE] tabular-nums">
-            {activeMetricOption.formula}
+          <code className="block font-mono text-[11px] leading-snug text-[#F5F0EE] tabular-nums break-words">
+            Cost(u, v) = ({(weights.w1 ?? 0).toFixed(2)} × normJarak) + (
+            {(weights.w2 ?? 0).toFixed(2)} × normWaktu)
           </code>
         </div>
 
@@ -344,10 +355,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
     );
   }
 
-  const { route, metrics, scenarioName, startState, endState, costMetric } = ucsResult;
-  const isTimeMode = costMetric === "time";
-  const costUnit = isTimeMode ? "mnt" : "km";
-  const costDecimals = isTimeMode ? 1 : 2;
+  const { route, metrics, scenarioName, startState, endState } = ucsResult;
 
   const expansionPct =
     metrics.nodeCount > 0
@@ -380,7 +388,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
               Start &amp; Goal State
             </span>
             <span className="font-mono text-[10px] text-[#FCA5A5]">
-              {isTimeMode ? "Waktu Tercepat" : "Jarak Terdekat"}
+              Shortest Path
             </span>
           </div>
           <div className="grid grid-cols-2 divide-x divide-[#332B2B]">
@@ -396,7 +404,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
                 {startState.nodeName}
               </div>
               <div className="font-mono text-[10px] text-[#B3A6A2] tabular-nums mt-0.5">
-                g(s) = {(0).toFixed(costDecimals)} {costUnit}
+                g(s) = 0.0000
               </div>
             </div>
 
@@ -412,7 +420,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
                 {endState.nodeName}
               </div>
               <div className="font-mono text-[10px] text-[#F87171] font-semibold tabular-nums mt-0.5">
-                g(goal) = {endState.cost.toFixed(costDecimals)} {costUnit}
+                g(goal) = {endState.cost.toFixed(4)}
               </div>
             </div>
           </div>
@@ -468,8 +476,8 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
         </div>
         <div className="grid grid-cols-2 divide-x divide-y divide-[#332B2B]">
           <MetricCell
-            label={`Total Cost (${costUnit})`}
-            value={`${route.totalCost.toFixed(costDecimals)} ${costUnit}`}
+            label="Total Cost"
+            value={route.totalCost.toFixed(4)}
             accent
           />
           <MetricCell
@@ -488,7 +496,7 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
       </div>
 
       {/* Per-Segment Cost Breakdown */}
-      <SegmentCostTable route={route} costMetric={costMetric} />
+      <SegmentCostTable route={route} />
 
       {/* UCS Search Performance */}
       <div className="border border-[#7F1D1D] rounded-[4px] overflow-hidden bg-[#141111]">
@@ -547,11 +555,8 @@ function SummaryTab({ ucsResult, isRouteStale = false }) {
   );
 }
 
-function SegmentCostTable({ route, costMetric = "distance" }) {
+function SegmentCostTable({ route }) {
   const nameById = new Map(route.pathNodes.map((n) => [n.id, n.name]));
-  const isTimeMode = costMetric === "time";
-  const costUnit = isTimeMode ? "mnt" : "km";
-  const costDecimals = isTimeMode ? 1 : 2;
 
   return (
     <div className="border border-[#332B2B] rounded-[4px] overflow-hidden bg-[#141111]">
@@ -560,7 +565,7 @@ function SegmentCostTable({ route, costMetric = "distance" }) {
           Rincian Cost per Segmen
         </span>
         <span className="font-mono text-[10px] text-[#B3A6A2]">
-          Σ Cost = {route.totalCost.toFixed(costDecimals)} {costUnit}
+          Σ Cost = Total Cost
         </span>
       </div>
       <div className="overflow-x-auto">
@@ -580,7 +585,7 @@ function SegmentCostTable({ route, costMetric = "distance" }) {
                 mnt
               </th>
               <th scope="col" className="px-2 py-1 font-medium text-right">
-                Cost ({costUnit})
+                Cost
               </th>
             </tr>
           </thead>
@@ -606,7 +611,7 @@ function SegmentCostTable({ route, costMetric = "distance" }) {
                   {seg.durationMin.toFixed(1)}
                 </td>
                 <td className="px-2 py-1 font-mono text-right font-semibold">
-                  {seg.stepCost.toFixed(costDecimals)}
+                  {seg.stepCost.toFixed(4)}
                 </td>
               </tr>
             ))}
@@ -623,7 +628,7 @@ function SegmentCostTable({ route, costMetric = "distance" }) {
                 {route.totalDurationMin.toFixed(1)}
               </td>
               <td className="px-2 py-1 font-mono text-right text-[#F87171]">
-                {route.totalCost.toFixed(costDecimals)} {costUnit}
+                {route.totalCost.toFixed(4)}
               </td>
             </tr>
           </tfoot>
@@ -691,9 +696,6 @@ function SummaryEmptyState() {
  * ========================================================================== */
 function TraceTab({ ucsResult }) {
   const logs = ucsResult?.traceLogs ?? [];
-  const isTimeMode = ucsResult?.costMetric === "time";
-  const costUnit = isTimeMode ? "mnt" : "km";
-  const costDecimals = isTimeMode ? 1 : 2;
 
   return (
     <div className="h-full flex flex-col">
@@ -718,9 +720,7 @@ function TraceTab({ ucsResult }) {
                 <th className="py-1.5 px-2">Iter</th>
                 <th className="py-1.5 px-2">Node</th>
                 <th className="py-1.5 px-2">Dari</th>
-                <th className="py-1.5 px-2 text-right">
-                  Cost ({costUnit})
-                </th>
+                <th className="py-1.5 px-2 text-right">Cost</th>
                 <th className="py-1.5 px-2 text-right">Status</th>
               </tr>
             </thead>
@@ -746,7 +746,7 @@ function TraceTab({ ucsResult }) {
                       {entry.parentName}
                     </td>
                     <td className="py-1.5 px-2 text-right">
-                      {entry.cumulativeCost.toFixed(costDecimals)}
+                      {entry.cumulativeCost.toFixed(3)}
                     </td>
                     <td className="py-1.5 px-2 text-right">
                       <span
@@ -804,41 +804,35 @@ function BenchmarkTab({ benchmarkHistory, onClearBenchmark }) {
             <thead className="sticky top-0 bg-[#1E1919] border-b border-[#332B2B] z-10">
               <tr className="font-mono text-[10px] font-semibold text-[#B3A6A2]">
                 <th className="py-1.5 px-2">Start → Goal</th>
-                <th className="py-1.5 px-2 text-right">Cost</th>
+                <th className="py-1.5 px-2 text-right">km</th>
                 <th className="py-1.5 px-2 text-right">Closed</th>
                 <th className="py-1.5 px-2 text-right">Queue</th>
                 <th className="py-1.5 px-2 text-right">ms</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#332B2B]/80 font-mono text-[10px] tabular-nums">
-              {benchmarkHistory.map((row) => {
-                const isTime = row.costMetric === "time";
-                return (
-                  <tr
-                    key={row.id}
-                    className="text-[#F5F0EE] hover:bg-[#1E1919]"
-                  >
-                    <td className="py-1.5 px-2 font-sans font-medium truncate max-w-[155px]">
-                      {row.scenarioName}
-                    </td>
-                    <td className="py-1.5 px-2 text-right">
-                      {row.totalCost.toFixed(isTime ? 1 : 2)}{" "}
-                      <span className="text-[#B3A6A2]">
-                        {isTime ? "mnt" : "km"}
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-2 text-right font-semibold">
-                      {row.expandedNodes.toLocaleString("id-ID")}
-                    </td>
-                    <td className="py-1.5 px-2 text-right font-bold text-[#F87171]">
-                      {row.maxQueueSize.toLocaleString("id-ID")}
-                    </td>
-                    <td className="py-1.5 px-2 text-right text-[#B3A6A2]">
-                      {row.executionTimeMs.toFixed(2)}
-                    </td>
-                  </tr>
-                );
-              })}
+              {benchmarkHistory.map((row) => (
+                <tr
+                  key={row.id}
+                  className="text-[#F5F0EE] hover:bg-[#1E1919]"
+                >
+                  <td className="py-1.5 px-2 font-sans font-medium truncate max-w-[155px]">
+                    {row.scenarioName}
+                  </td>
+                  <td className="py-1.5 px-2 text-right">
+                    {row.totalDistanceKm.toFixed(1)}
+                  </td>
+                  <td className="py-1.5 px-2 text-right font-semibold">
+                    {row.expandedNodes.toLocaleString("id-ID")}
+                  </td>
+                  <td className="py-1.5 px-2 text-right font-bold text-[#F87171]">
+                    {row.maxQueueSize.toLocaleString("id-ID")}
+                  </td>
+                  <td className="py-1.5 px-2 text-right text-[#B3A6A2]">
+                    {row.executionTimeMs.toFixed(2)}
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         )}

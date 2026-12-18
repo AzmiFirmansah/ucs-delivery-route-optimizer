@@ -3,19 +3,36 @@ import { MinHeap } from "./minHeap.js";
 const INITIAL_TRACE_LIMIT = 50;
 
 /**
- * Menghitung Cost non-negatif untuk edge (u -> v) berdasarkan kriteria:
- * - "distance" : Jarak dalam kilometer (km)
- * - "time"     : Waktu tempuh dalam menit (mnt)
+ * Menghitung nilai maksimum untuk normalisasi parameter Composite Cost Function
+ * pada studi kasus pencarian jalur terdekat (Jarak + Waktu Tempuh).
  */
-export function computeEdgeCost(edge, costMetric = "distance") {
-  if (costMetric === "time") {
-    return Math.max(0.01, Number(edge.durationMin ?? 0));
+export function computeNormalization(edges) {
+  let maxDistanceKm = 1;
+  let maxDurationMin = 1;
+
+  for (const edge of edges) {
+    if (edge.distanceKm > maxDistanceKm) maxDistanceKm = edge.distanceKm;
+    if (edge.durationMin > maxDurationMin) maxDurationMin = edge.durationMin;
   }
-  return Math.max(0.01, Number(edge.distanceKm ?? 0));
+
+  return {
+    maxDistanceKm,
+    maxDurationMin,
+  };
 }
 
-function roundCost(value, costMetric) {
-  return Number(value.toFixed(costMetric === "time" ? 1 : 2));
+/**
+ * Menghitung Composite Cost non-negatif untuk edge (u -> v):
+ * Cost(u, v) = (w1 * normJarak) + (w2 * normWaktu)
+ */
+export function computeEdgeCost(edge, normalization, weights) {
+  const normJarak = Math.max(0, edge.distanceKm) / normalization.maxDistanceKm;
+  const normWaktu = Math.max(0, edge.durationMin) / normalization.maxDurationMin;
+
+  const w1 = Math.max(0, weights.w1 ?? 0);
+  const w2 = Math.max(0, weights.w2 ?? 0);
+
+  return w1 * normJarak + w2 * normWaktu;
 }
 
 /**
@@ -27,7 +44,8 @@ function buildStepByStepFrames({
   endNode,
   nodeMap,
   adjacency,
-  costMetric,
+  normalization,
+  weights,
 }) {
   const openQueue = new MinHeap((a, b) => a.cost - b.cost);
   const closedSet = new Set();
@@ -57,7 +75,7 @@ function buildStepByStepFrames({
       const neighbors = adjacency.get(current.nodeId) ?? [];
       for (const { to, edge } of neighbors) {
         const targetNode = nodeMap.get(to);
-        const stepCost = computeEdgeCost(edge, costMetric);
+        const stepCost = computeEdgeCost(edge, normalization, weights);
         const nextCost = current.cost + stepCost;
 
         if (closedSet.has(to)) {
@@ -65,8 +83,8 @@ function buildStepByStepFrames({
             edgeId: edge.id,
             toNodeId: to,
             toNodeName: targetNode?.name ?? to,
-            stepCost: roundCost(stepCost, costMetric),
-            nextCost: roundCost(nextCost, costMetric),
+            stepCost: Number(stepCost.toFixed(3)),
+            nextCost: Number(nextCost.toFixed(3)),
             action: "skip-closed",
           });
           continue;
@@ -78,8 +96,8 @@ function buildStepByStepFrames({
             edgeId: edge.id,
             toNodeId: to,
             toNodeName: targetNode?.name ?? to,
-            stepCost: roundCost(stepCost, costMetric),
-            nextCost: roundCost(nextCost, costMetric),
+            stepCost: Number(stepCost.toFixed(3)),
+            nextCost: Number(nextCost.toFixed(3)),
             action: "skip-worse",
           });
           continue;
@@ -96,8 +114,8 @@ function buildStepByStepFrames({
           edgeId: edge.id,
           toNodeId: to,
           toNodeName: targetNode?.name ?? to,
-          stepCost: roundCost(stepCost, costMetric),
-          nextCost: roundCost(nextCost, costMetric),
+          stepCost: Number(stepCost.toFixed(3)),
+          nextCost: Number(nextCost.toFixed(3)),
           action: "push",
         });
       }
@@ -123,7 +141,7 @@ function buildStepByStepFrames({
     const topOpenQueue = activeCandidates.slice(0, 4).map((item) => ({
       nodeId: item.nodeId,
       nodeName: nodeMap.get(item.nodeId)?.name ?? item.nodeId,
-      cost: roundCost(item.cost, costMetric),
+      cost: Number(item.cost.toFixed(4)),
     }));
 
     const currentNode = nodeMap.get(current.nodeId);
@@ -131,7 +149,7 @@ function buildStepByStepFrames({
       iteration,
       nodeId: current.nodeId,
       nodeName: currentNode?.name ?? current.nodeId,
-      cumulativeCost: roundCost(current.cost, costMetric),
+      cumulativeCost: Number(current.cost.toFixed(4)),
       pathNodeIds: chain,
       evaluatedNeighbors,
       topOpenQueue,
@@ -147,7 +165,7 @@ function buildStepByStepFrames({
 }
 
 /**
- * Menjalankan Uniform Cost Search (UCS) untuk Pencarian Jalur Terdekat / Tercepat
+ * Menjalankan Uniform Cost Search (UCS) untuk Pencarian Jalur Terdekat
  * dari 1 titik Start State menuju 1 titik Goal/End State.
  *
  * State      : currentNodeId
@@ -157,14 +175,14 @@ function buildStepByStepFrames({
 export function runShortestPathUCS({
   nodes,
   edges,
-  costMetric = "distance",
+  weights,
   startNodeId,
   endNodeId,
 }) {
   if (!nodes || nodes.length < 2) {
     return {
       success: false,
-      error: "Tambahkan minimal 2 titik lokasi pada peta untuk mencari jalur.",
+      error: "Tambahkan minimal 2 titik lokasi pada peta untuk mencari jalur terdekat.",
     };
   }
 
@@ -196,6 +214,14 @@ export function runShortestPathUCS({
     };
   }
 
+  const weightSum = (weights.w1 ?? 0) + (weights.w2 ?? 0);
+  if (weightSum <= 0) {
+    return {
+      success: false,
+      error: "Minimal satu bobot Composite Cost (w1 atau w2) harus lebih besar dari 0.",
+    };
+  }
+
   if (!edges || edges.length === 0) {
     return {
       success: false,
@@ -204,8 +230,9 @@ export function runShortestPathUCS({
   }
 
   const startTime = performance.now();
-  const resolvedMetric = costMetric === "time" ? "time" : "distance";
+
   const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  const normalization = computeNormalization(edges);
 
   // Bangun adjacency list tak berarah
   const adjacency = new Map(nodes.map((n) => [n.id, []]));
@@ -263,7 +290,7 @@ export function runShortestPathUCS({
       nodeId: current.nodeId,
       nodeName: currentNode?.name ?? current.nodeId,
       parentName: parentNode?.name ?? "—",
-      cumulativeCost: roundCost(current.cost, resolvedMetric),
+      cumulativeCost: Number(current.cost.toFixed(4)),
       status: isGoal
         ? "Goal Reached"
         : iteration === 1
@@ -287,7 +314,7 @@ export function runShortestPathUCS({
         continue;
       }
 
-      const stepCost = computeEdgeCost(edge, resolvedMetric);
+      const stepCost = computeEdgeCost(edge, normalization, weights);
       const nextCost = current.cost + stepCost;
 
       const knownBest = bestCostByNode.get(to);
@@ -315,7 +342,6 @@ export function runShortestPathUCS({
   if (!goalState) {
     return {
       success: false,
-      costMetric: resolvedMetric,
       error: `Tidak ditemukan jalur terhubung dari "${startNode.name}" ke "${endNode.name}". Periksa apakah ada titik yang terisolasi.`,
       startState: startStateMeta,
       endState: {
@@ -370,7 +396,7 @@ export function runShortestPathUCS({
         to: step.nodeId,
         distanceKm: step.viaEdge.distanceKm,
         durationMin: step.viaEdge.durationMin,
-        stepCost: roundCost(step.stepCost, resolvedMetric),
+        stepCost: step.stepCost,
       });
     }
   }
@@ -380,21 +406,19 @@ export function runShortestPathUCS({
     endNode,
     nodeMap,
     adjacency,
-    costMetric: resolvedMetric,
+    normalization,
+    weights,
   });
-
-  const totalCost = roundCost(goalState.state.cost, resolvedMetric);
 
   const endStateMeta = {
     nodeId: endNode.id,
     nodeName: endNode.name,
-    cost: totalCost,
+    cost: Number(goalState.state.cost.toFixed(4)),
     label: endNode.name,
   };
 
   return {
     success: true,
-    costMetric: resolvedMetric,
     startState: startStateMeta,
     endState: endStateMeta,
     route: {
@@ -405,7 +429,7 @@ export function runShortestPathUCS({
       endNodeId: endNode.id,
       nodesOnRouteCount: pathNodeIds.length,
       segmentCount: pathEdges.length,
-      totalCost,
+      totalCost: Number(goalState.state.cost.toFixed(4)),
       totalDistanceKm: Number(totalDistanceKm.toFixed(2)),
       totalDurationMin: Number(totalDurationMin.toFixed(1)),
     },
@@ -418,5 +442,6 @@ export function runShortestPathUCS({
     },
     traceLogs,
     playbackFrames,
+    normalization,
   };
 }
