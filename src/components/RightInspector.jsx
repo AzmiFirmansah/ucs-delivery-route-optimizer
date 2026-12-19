@@ -682,6 +682,14 @@ function SummaryTab({
       {/* Per-Segment Cost Breakdown */}
       <SegmentCostTable route={route} criterionMode={criterionMode} />
 
+      {/* All Simple Paths Candidate Comparison */}
+      {ucsResult.candidatePaths && (
+        <CandidatePathsTable
+          candidatePaths={ucsResult.candidatePaths}
+          criterionMode={criterionMode}
+        />
+      )}
+
       {/* UCS Search Performance */}
       <div className="border border-[#7F1D1D] rounded-[4px] overflow-hidden bg-[#141111]">
         <div className="px-3 py-1.5 bg-[#2D1415] border-b border-[#7F1D1D] flex items-center justify-between">
@@ -735,6 +743,84 @@ function SummaryTab({
           </div>
         </div>
       </div>
+    </div>
+  );
+}
+
+function CandidatePathsTable({ candidatePaths, criterionMode = "distance" }) {
+  const { skipped, reason, paths = [] } = candidatePaths;
+
+  return (
+    <div className="border border-[#332B2B] rounded-[4px] overflow-hidden bg-[#141111]">
+      <div className="px-3 py-1.5 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between gap-2">
+        <span className="text-[11px] font-semibold text-[#F5F0EE]">
+          Perbandingan Rute Kandidat (All Simple Paths)
+        </span>
+        {!skipped && (
+          <span className="font-mono text-[10px] text-[#B3A6A2] tabular-nums">
+            {paths.length} rute
+          </span>
+        )}
+      </div>
+
+      {skipped ? (
+        <div className="px-3 py-2.5 text-[11px] text-[#B3A6A2]">
+          {reason}
+        </div>
+      ) : paths.length === 0 ? (
+        <div className="px-3 py-2.5 text-[11px] text-[#B3A6A2]">
+          Tidak ada rute kandidat lain.
+        </div>
+      ) : (
+        <div className="max-h-52 overflow-y-auto divide-y divide-[#332B2B]">
+          {paths.map((item, idx) => (
+            <div
+              key={item.id}
+              className={`px-3 py-2 text-[11px] ${
+                item.isOptimal ? "bg-[#431407]/40" : ""
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <span className="font-mono text-[10px] font-semibold text-[#B3A6A2] tabular-nums">
+                  #{idx + 1}
+                </span>
+                <span
+                  className={`px-1.5 py-0.5 rounded-[2px] text-[10px] font-semibold ${
+                    item.isOptimal
+                      ? "bg-[#9A3412] text-[#FFEDD5]"
+                      : "bg-[#2D1415] text-[#FCA5A5]"
+                  }`}
+                >
+                  {item.isOptimal ? "Pemenang UCS" : "Memutar / Ditolak"}
+                </span>
+              </div>
+              <div className="text-[#F5F0EE] leading-snug break-words mb-1">
+                {item.pathNames.join(" → ")}
+              </div>
+              <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-[#B3A6A2] tabular-nums">
+                <span>
+                  {formatDistanceKm(item.totalDistanceKm)} ·{" "}
+                  {formatDurationMin(item.totalDurationMin)}
+                </span>
+                <span
+                  className={
+                    item.isOptimal
+                      ? "font-bold text-[#FB923C]"
+                      : "text-[#F5F0EE]"
+                  }
+                >
+                  Cost {formatCostNumber(item.totalCost, criterionMode)}
+                </span>
+              </div>
+            </div>
+          ))}
+          {reason && (
+            <div className="px-3 py-1.5 text-[10px] text-[#B3A6A2] bg-[#1E1919]/60">
+              {reason}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

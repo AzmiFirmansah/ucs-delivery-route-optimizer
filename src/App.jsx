@@ -314,6 +314,8 @@ export default function App() {
                 ...edge,
                 geometry: road.geometry,
                 isRoadSnapped: true,
+                routingError: null,
+                isRoutingPending: false,
                 ...(edge.isManual
                   ? {}
                   : {
@@ -322,13 +324,12 @@ export default function App() {
                     }),
               };
             }
-            if (edge.isManual) return edge;
             return {
               ...edge,
-              durationMin: estimateDurationMin(
-                edge.distanceKm,
-                modeMeta.fallbackSpeedKmh,
-              ),
+              geometry: null,
+              isRoadSnapped: false,
+              isRoutingPending: false,
+              routingError: "Gagal memuat rute jalan raya (OSRM/Valhalla).",
             };
           }),
         );
@@ -336,7 +337,7 @@ export default function App() {
         setStatusNotice(
           snappedCount > 0
             ? `${snappedCount} jalur disesuaikan ke rute nyata ${modeMeta.label}.`
-            : `Moda ${modeMeta.label} aktif (menggunakan estimasi kecepatan lokal).`,
+            : `Gagal memuat rute jalan raya untuk moda ${modeMeta.label}. Klik segmen untuk coba lagi.`,
         );
       })
       .finally(() => {
@@ -825,6 +826,8 @@ export default function App() {
       isManual: false,
       geometry: null,
       isRoadSnapped: false,
+      isRoutingPending: Boolean(followRoads),
+      routingError: null,
     };
 
     setEdges((prev) => [...prev, newEdge]);
@@ -856,8 +859,22 @@ export default function App() {
         if (edgeReqVersionRef.current.get(edgeId) !== reqVer) return;
         const road = routes?.[0];
         if (!road) {
+          setEdges((currEdges) =>
+            currEdges.map((edge) =>
+              edge.id === edgeId
+                ? {
+                    ...edge,
+                    geometry: null,
+                    isRoadSnapped: false,
+                    isRoutingPending: false,
+                    routingError:
+                      "Gagal memuat rute jalan raya (OSRM/Valhalla).",
+                  }
+                : edge,
+            ),
+          );
           setStatusNotice(
-            `Jalur ${fromNode.name} ↔ ${toNode.name} memakai estimasi lokal ${modeMeta.label} (${formatDistanceKm(distanceKm)}, ${formatDurationMin(durationMin)}).`,
+            `Gagal memuat rute jalan raya ${fromNode.name} ↔ ${toNode.name}. Klik edge untuk coba muat ulang.`,
           );
           return;
         }
@@ -871,6 +888,8 @@ export default function App() {
               ...edge,
               geometry: road.geometry,
               isRoadSnapped: true,
+              isRoutingPending: false,
+              routingError: null,
               ...(detours.length > 0 ? { branchLabel: "Jalur Utama" } : {}),
               ...(edge.isManual
                 ? {}
@@ -923,11 +942,24 @@ export default function App() {
             durationMin: road.durationMin,
             geometry: road.geometry,
             isRoadSnapped: true,
+            isRoutingPending: false,
+            routingError: null,
             isManual: false,
           };
           handleUpdateEdge(edgeId, updates);
           return updates;
         }
+        const errUpdates = {
+          geometry: null,
+          isRoadSnapped: false,
+          isRoutingPending: false,
+          routingError: "Gagal memuat rute jalan raya (OSRM/Valhalla).",
+        };
+        handleUpdateEdge(edgeId, errUpdates);
+        setStatusNotice(
+          `Gagal memuat ulang rute ${fromNode.name} ↔ ${toNode.name} dari OSRM.`,
+        );
+        return null;
       } finally {
         setPendingRoadCount((c) => Math.max(0, c - 1));
       }

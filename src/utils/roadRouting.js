@@ -2,12 +2,15 @@ import { estimateDurationMin, haversineDistanceKm } from "./geo.js";
 
 const VALHALLA_URL = "https://valhalla1.openstreetmap.de/route";
 const OSRM_BASE_URL = "https://router.project-osrm.org/route/v1";
-const DEFAULT_TIMEOUT_MS = 6500;
+const DEFAULT_TIMEOUT_MS = 7500;
+const STORAGE_PREFIX = "ucs_road_cache_v1_";
+const THROTTLE_GAP_MS = 100;
 
 /**
  * Daftar profil moda kendaraan nyata yang didukung oleh routing engine.
  * - Valhalla mendukung profil native: auto, motorcycle, bicycle, pedestrian.
- * - OSRM dipakai sebagai fallback otomatis jika Valhalla tidak tersedia.
+ * - OSRM dipakai dengan overview=full&geometries=geojson dan fallback ke driving
+ *   (dengan penyesuaian durasi) jika profil spesifik tidak tersedia.
  */
 export const VEHICLE_MODES = [
   {
@@ -33,6 +36,7 @@ export const VEHICLE_MODES = [
     osrmProfile: "bike",
     fallbackSpeedKmh: 15,
     osrmDurationFactor: 1.0,
+    drivingFallbackFactor: 2.3,
   },
   {
     id: "pedestrian",
@@ -41,6 +45,7 @@ export const VEHICLE_MODES = [
     osrmProfile: "foot",
     fallbackSpeedKmh: 5,
     osrmDurationFactor: 1.0,
+    drivingFallbackFactor: 6.5,
   },
 ];
 
@@ -48,12 +53,51 @@ export function getVehicleModeMeta(modeId) {
   return VEHICLE_MODES.find((m) => m.id === modeId) ?? VEHICLE_MODES[0];
 }
 
-// In-memory cache per profil & pasangan koordinat untuk mencegah request berulang
+// In-memory cache + localStorage persisten
 const roadCache = new Map();
 const alternativesCache = new Map();
 
 function makeCoordCacheKey(modeId, lat1, lng1, lat2, lng2) {
   return `${modeId}__${lat1.toFixed(5)},${lng1.toFixed(5)}__${lat2.toFixed(5)},${lng2.toFixed(5)}`;
+}
+
+function readLocalCache(kind, key) {
+  try {
+    const storage = globalThis.localStorage;
+    if (!storage) return null;
+    const raw = storage.getItem(`${STORAGE_PREFIX}${kind}_${key}`);
+    if (!raw) return null;
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalCache(kind, key, value) {
+  try {
+    const storage = globalThis.localStorage;
+    if (!storage) return;
+    storage.setItem(`${STORAGE_PREFIX}${kind}_${key}`, JSON.stringify(value));
+  } catch {
+    // Abaikan jika kuota localStorage penuh atau tidak tersedia
+  }
+}
+
+// Antrean berurutan / throttled queue agar tidak menembak banyak request paralel sekaligus
+let routingQueueTail = Promise.resolve();
+
+function enqueueRoutingTask(taskFn) {
+  const run = routingQueueTail.then(async () => {
+    try {
+      return await taskFn();
+    } finally {
+      await new Promise((resolve) =>
+        globalThis.setTimeout(resolve, THROTTLE_GAP_MS),
+      );
+    }
+  });
+  routingQueueTail = run.catch(() => {});
+  return run;
 }
 
 /**
@@ -87,8 +131,8 @@ function decodePolyline6(encoded) {
     lng += result & 1 ? ~(result >> 1) : result >> 1;
 
     coords.push([
-      Number((lat / 1e6).toFixed(5)),
-      Number((lng / 1e6).toFixed(5)),
+      Number((lat / 1e6).toFixed(6)),
+      Number((lng / 1e6).toFixed(6)),
     ]);
   }
 
@@ -97,12 +141,12 @@ function decodePolyline6(encoded) {
 
 function attachAnchors(roadPoints, fromNode, toNode) {
   const startAnchor = [
-    Number(fromNode.lat.toFixed(5)),
-    Number(fromNode.lng.toFixed(5)),
+    Number(fromNode.lat.toFixed(6)),
+    Number(fromNode.lng.toFixed(6)),
   ];
   const endAnchor = [
-    Number(toNode.lat.toFixed(5)),
-    Number(toNode.lng.toFixed(5)),
+    Number(toNode.lat.toFixed(6)),
+    Number(toNode.lng.toFixed(6)),
   ];
   return [startAnchor, ...roadPoints, endAnchor];
 }
@@ -195,14 +239,20 @@ async function fetchValhallaRoutes(
   }
 }
 
-function parseOSRMRoute(route, fromNode, toNode, modeMeta) {
+function parseOSRMRoute(
+  route,
+  fromNode,
+  toNode,
+  modeMeta,
+  durationFactorOverride = null,
+) {
   const coords = route?.geometry?.coordinates;
   if (!Array.isArray(coords) || coords.length < 2) return null;
 
-  // GeoJSON menggunakan [lng, lat] -> konversi ke Leaflet [lat, lng]
+  // Konversi GeoJSON [lng, lat] -> Leaflet [lat, lng]
   const roadPoints = coords.map(([lng, lat]) => [
-    Number(lat.toFixed(5)),
-    Number(lng.toFixed(5)),
+    Number(lat.toFixed(6)),
+    Number(lng.toFixed(6)),
   ]);
 
   const rawDistanceKm = Number((route.distance / 1000).toFixed(2));
@@ -217,9 +267,8 @@ function parseOSRMRoute(route, fromNode, toNode, modeMeta) {
           toNode.lng,
         ),
   );
-  const rawDurationMin = Number(
-    (((route.duration / 60) * modeMeta.osrmDurationFactor) || 0).toFixed(1),
-  );
+  const factor = durationFactorOverride ?? modeMeta.osrmDurationFactor;
+  const rawDurationMin = Number((((route.duration / 60) * factor) || 0).toFixed(1));
   const durationMin = Math.max(
     1,
     Number.isFinite(rawDurationMin) && rawDurationMin > 0
@@ -250,16 +299,42 @@ async function fetchOSRMRoutes(
       alternatives > 0 && waypoints.length === 2
         ? `&alternatives=${alternatives}`
         : "";
-    const url = `${OSRM_BASE_URL}/${modeMeta.osrmProfile}/${coordStr}?overview=simplified&geometries=geojson${altParam}`;
+    const url = `${OSRM_BASE_URL}/${modeMeta.osrmProfile}/${coordStr}?overview=full&geometries=geojson${altParam}`;
     const response = await fetch(url, { signal });
-    if (!response.ok) return [];
 
-    const data = await response.json();
-    if (!Array.isArray(data?.routes)) return [];
+    if (response.ok) {
+      const data = await response.json();
+      if (Array.isArray(data?.routes) && data.routes.length > 0) {
+        return data.routes
+          .map((r) => parseOSRMRoute(r, fromNode, toNode, modeMeta))
+          .filter(Boolean);
+      }
+    }
 
-    return data.routes
-      .map((r) => parseOSRMRoute(r, fromNode, toNode, modeMeta))
-      .filter(Boolean);
+    // Jika profil non-driving (bike/foot) tidak didukung server OSRM,
+    // gunakan geometri jalan driving yang tersedia dengan penyesuaian durasi.
+    if (modeMeta.osrmProfile !== "driving") {
+      const fallbackUrl = `${OSRM_BASE_URL}/driving/${coordStr}?overview=full&geometries=geojson${altParam}`;
+      const fallbackRes = await fetch(fallbackUrl, { signal });
+      if (fallbackRes.ok) {
+        const fallbackData = await fallbackRes.json();
+        if (Array.isArray(fallbackData?.routes)) {
+          return fallbackData.routes
+            .map((r) =>
+              parseOSRMRoute(
+                r,
+                fromNode,
+                toNode,
+                modeMeta,
+                modeMeta.drivingFallbackFactor ?? 1.0,
+              ),
+            )
+            .filter(Boolean);
+        }
+      }
+    }
+
+    return [];
   } catch {
     return [];
   }
@@ -279,7 +354,6 @@ function computeDetourWaypoints(fromNode, toNode) {
 
   if (span < 1e-6) return [];
 
-  // Offset tegak lurus ~45% dari bentang garis (minimal ~0.005 derajat / ~550m)
   const offsetScale = Math.max(0.005, span * 0.45);
   const perpLat = (-dLng / span) * offsetScale;
   const perpLng = (dLat / span) * offsetScale;
@@ -307,7 +381,6 @@ function deduplicateAndSortRoutes(routes, maxCount = 3) {
     const sig = getRouteSignature(r);
     if (seenSignatures.has(sig)) continue;
 
-    // Hindari jalur yang hampir identik panjang & titik tengahnya
     const pts = r.geometry ?? [];
     const mid = pts[Math.floor(pts.length / 2)] ?? [0, 0];
     const isTooSimilar = unique.some((existing) => {
@@ -329,6 +402,7 @@ function deduplicateAndSortRoutes(routes, maxCount = 3) {
 
 /**
  * Mengambil geometri ruas jalan raya utama antara dua titik sesuai moda kendaraan.
+ * Menggunakan cache in-memory + localStorage serta antrean berurutan (throttled).
  */
 export async function fetchRoadSegment(fromNode, toNode, options = {}) {
   if (!fromNode || !toNode) return null;
@@ -345,51 +419,86 @@ export async function fetchRoadSegment(fromNode, toNode, options = {}) {
     return roadCache.get(cacheKey);
   }
 
-  const controller = new AbortController();
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const timeoutId = globalThis.setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const valhallaList = await fetchValhallaRoutes(
-      [
-        { lat: fromNode.lat, lon: fromNode.lng },
-        { lat: toNode.lat, lon: toNode.lng },
-      ],
-      fromNode,
-      toNode,
-      modeMeta,
-      controller.signal,
-      0,
-    );
-    if (valhallaList[0]) {
-      roadCache.set(cacheKey, valhallaList[0]);
-      return valhallaList[0];
-    }
-
-    const osrmList = await fetchOSRMRoutes(
-      [
-        { lat: fromNode.lat, lng: fromNode.lng },
-        { lat: toNode.lat, lng: toNode.lng },
-      ],
-      fromNode,
-      toNode,
-      modeMeta,
-      controller.signal,
-      0,
-    );
-    if (osrmList[0]) {
-      roadCache.set(cacheKey, osrmList[0]);
-      return osrmList[0];
-    }
-
-    return null;
-  } finally {
-    globalThis.clearTimeout(timeoutId);
+  const persisted = readLocalCache("seg", cacheKey);
+  if (persisted?.geometry?.length >= 2) {
+    roadCache.set(cacheKey, persisted);
+    return persisted;
   }
+
+  return enqueueRoutingTask(async () => {
+    if (roadCache.has(cacheKey)) return roadCache.get(cacheKey);
+
+    const controller = new AbortController();
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const timeoutId = globalThis.setTimeout(
+      () => controller.abort(),
+      timeoutMs,
+    );
+
+    try {
+      // Gunakan OSRM overview=full untuk Mobil/Sepeda/Kaki, dan Valhalla untuk Motor
+      if (modeMeta.id === "motorcycle") {
+        const valhallaList = await fetchValhallaRoutes(
+          [
+            { lat: fromNode.lat, lon: fromNode.lng },
+            { lat: toNode.lat, lon: toNode.lng },
+          ],
+          fromNode,
+          toNode,
+          modeMeta,
+          controller.signal,
+          0,
+        );
+        if (valhallaList[0]) {
+          roadCache.set(cacheKey, valhallaList[0]);
+          writeLocalCache("seg", cacheKey, valhallaList[0]);
+          return valhallaList[0];
+        }
+      }
+
+      const osrmList = await fetchOSRMRoutes(
+        [
+          { lat: fromNode.lat, lng: fromNode.lng },
+          { lat: toNode.lat, lng: toNode.lng },
+        ],
+        fromNode,
+        toNode,
+        modeMeta,
+        controller.signal,
+        0,
+      );
+      if (osrmList[0]) {
+        roadCache.set(cacheKey, osrmList[0]);
+        writeLocalCache("seg", cacheKey, osrmList[0]);
+        return osrmList[0];
+      }
+
+      const valhallaFallback = await fetchValhallaRoutes(
+        [
+          { lat: fromNode.lat, lon: fromNode.lng },
+          { lat: toNode.lat, lon: toNode.lng },
+        ],
+        fromNode,
+        toNode,
+        modeMeta,
+        controller.signal,
+        0,
+      );
+      if (valhallaFallback[0]) {
+        roadCache.set(cacheKey, valhallaFallback[0]);
+        writeLocalCache("seg", cacheKey, valhallaFallback[0]);
+        return valhallaFallback[0];
+      }
+
+      return null;
+    } finally {
+      globalThis.clearTimeout(timeoutId);
+    }
+  });
 }
 
 /**
- * Mengambil jalur utama DAN jalur memutar (percabangan alternatif walaupun jauh)
+ * Mengambil jalur utama DAN jalur memutar (percabangan alternatif)
  * yang menghubungkan dua simpul yang sama tanpa menambahkan simpul/koordinat baru ke graph.
  */
 export async function fetchRoadAlternatives(fromNode, toNode, options = {}) {
@@ -408,89 +517,121 @@ export async function fetchRoadAlternatives(fromNode, toNode, options = {}) {
     return alternativesCache.get(cacheKey);
   }
 
-  const controller = new AbortController();
-  const timeoutMs = options.timeoutMs ?? 8000;
-  const timeoutId = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  const persisted = readLocalCache("alt", cacheKey);
+  if (Array.isArray(persisted) && persisted.length > 0) {
+    alternativesCache.set(cacheKey, persisted);
+    roadCache.set(cacheKey, persisted[0]);
+    return persisted;
+  }
 
-  try {
-    // 1. Ambil rute utama + alternatif bawaan Valhalla (dan fallback OSRM jika kosong)
-    let candidates = await fetchValhallaRoutes(
-      [
-        { lat: fromNode.lat, lon: fromNode.lng },
-        { lat: toNode.lat, lon: toNode.lng },
-      ],
-      fromNode,
-      toNode,
-      modeMeta,
-      controller.signal,
-      3,
+  return enqueueRoutingTask(async () => {
+    if (alternativesCache.has(cacheKey)) return alternativesCache.get(cacheKey);
+
+    const controller = new AbortController();
+    const timeoutMs = options.timeoutMs ?? 9000;
+    const timeoutId = globalThis.setTimeout(
+      () => controller.abort(),
+      timeoutMs,
     );
 
-    let usedProvider = candidates.length > 0 ? "valhalla" : "osrm";
+    try {
+      let candidates = [];
+      let usedProvider = "osrm";
 
-    if (candidates.length === 0) {
-      candidates = await fetchOSRMRoutes(
-        [
-          { lat: fromNode.lat, lng: fromNode.lng },
-          { lat: toNode.lat, lng: toNode.lng },
-        ],
-        fromNode,
-        toNode,
-        modeMeta,
-        controller.signal,
-        3,
-      );
+      if (modeMeta.id === "motorcycle") {
+        candidates = await fetchValhallaRoutes(
+          [
+            { lat: fromNode.lat, lon: fromNode.lng },
+            { lat: toNode.lat, lon: toNode.lng },
+          ],
+          fromNode,
+          toNode,
+          modeMeta,
+          controller.signal,
+          3,
+        );
+        if (candidates.length > 0) usedProvider = "valhalla";
+      }
+
+      if (candidates.length === 0) {
+        candidates = await fetchOSRMRoutes(
+          [
+            { lat: fromNode.lat, lng: fromNode.lng },
+            { lat: toNode.lat, lng: toNode.lng },
+          ],
+          fromNode,
+          toNode,
+          modeMeta,
+          controller.signal,
+          3,
+        );
+        usedProvider = "osrm";
+      }
+
+      if (candidates.length === 0) {
+        candidates = await fetchValhallaRoutes(
+          [
+            { lat: fromNode.lat, lon: fromNode.lng },
+            { lat: toNode.lat, lon: toNode.lng },
+          ],
+          fromNode,
+          toNode,
+          modeMeta,
+          controller.signal,
+          3,
+        );
+        if (candidates.length > 0) usedProvider = "valhalla";
+      }
+
+      let uniqueRoutes = deduplicateAndSortRoutes(candidates, maxBranches);
+
+      if (uniqueRoutes.length < maxBranches && candidates.length > 0) {
+        const detourWaypoints = computeDetourWaypoints(fromNode, toNode);
+        for (const wp of detourWaypoints) {
+          const extra =
+            usedProvider === "valhalla"
+              ? await fetchValhallaRoutes(
+                  [
+                    { lat: fromNode.lat, lon: fromNode.lng },
+                    { lat: wp.lat, lon: wp.lng, type: "through" },
+                    { lat: toNode.lat, lon: toNode.lng },
+                  ],
+                  fromNode,
+                  toNode,
+                  modeMeta,
+                  controller.signal,
+                  0,
+                )
+              : await fetchOSRMRoutes(
+                  [
+                    { lat: fromNode.lat, lng: fromNode.lng },
+                    { lat: wp.lat, lng: wp.lng },
+                    { lat: toNode.lat, lng: toNode.lng },
+                  ],
+                  fromNode,
+                  toNode,
+                  modeMeta,
+                  controller.signal,
+                  0,
+                );
+          candidates = [...candidates, ...extra];
+          uniqueRoutes = deduplicateAndSortRoutes(candidates, maxBranches);
+          if (uniqueRoutes.length >= maxBranches) break;
+        }
+      }
+
+      if (uniqueRoutes.length > 0) {
+        roadCache.set(cacheKey, uniqueRoutes[0]);
+        alternativesCache.set(cacheKey, uniqueRoutes);
+        writeLocalCache("seg", cacheKey, uniqueRoutes[0]);
+        writeLocalCache("alt", cacheKey, uniqueRoutes);
+      }
+
+      return uniqueRoutes;
+    } finally {
+      globalThis.clearTimeout(timeoutId);
     }
-
-    let uniqueRoutes = deduplicateAndSortRoutes(candidates, maxBranches);
-
-    // 2. Jika baru dapat < 2 jalur (atau ingin memastikan ada jalur memutar),
-    //    lakukan probe lewat 2 titik belok sementara (tanpa menambah node ke graph).
-    if (uniqueRoutes.length < maxBranches) {
-      const detourWaypoints = computeDetourWaypoints(fromNode, toNode);
-      const detourBatches = await Promise.all(
-        detourWaypoints.map((wp) =>
-          usedProvider === "valhalla"
-            ? fetchValhallaRoutes(
-                [
-                  { lat: fromNode.lat, lon: fromNode.lng },
-                  { lat: wp.lat, lon: wp.lng, type: "through" },
-                  { lat: toNode.lat, lon: toNode.lng },
-                ],
-                fromNode,
-                toNode,
-                modeMeta,
-                controller.signal,
-                0,
-              )
-            : fetchOSRMRoutes(
-                [
-                  { lat: fromNode.lat, lng: fromNode.lng },
-                  { lat: wp.lat, lng: wp.lng },
-                  { lat: toNode.lat, lng: toNode.lng },
-                ],
-                fromNode,
-                toNode,
-                modeMeta,
-                controller.signal,
-                0,
-              ),
-        ),
-      );
-
-      candidates = [...candidates, ...detourBatches.flat()];
-      uniqueRoutes = deduplicateAndSortRoutes(candidates, maxBranches);
-    }
-
-    if (uniqueRoutes.length > 0) {
-      roadCache.set(cacheKey, uniqueRoutes[0]);
-      alternativesCache.set(cacheKey, uniqueRoutes);
-    }
-
-    return uniqueRoutes;
-  } finally {
-    globalThis.clearTimeout(timeoutId);
-  }
+  });
 }
 
 /**
