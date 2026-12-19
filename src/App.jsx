@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import CommandHeader from "./components/CommandHeader";
 import MapCanvas from "./components/MapCanvas";
 import RightInspector from "./components/RightInspector";
@@ -49,6 +49,13 @@ export default function App() {
   const [statusNotice, setStatusNotice] = useState(
     "Skenario Kecil siap (5 titik). Pilih Start & Goal lalu jalankan UCS.",
   );
+  const edgeReqVersionRef = useRef(new Map());
+
+  const bumpEdgeReqVersion = (edgeId) => {
+    const nextVer = (edgeReqVersionRef.current.get(edgeId) ?? 0) + 1;
+    edgeReqVersionRef.current.set(edgeId, nextVer);
+    return nextVer;
+  };
 
   const playbackFrames = ucsResult?.success
     ? (ucsResult.playbackFrames ?? [])
@@ -176,6 +183,12 @@ export default function App() {
 
   const handleStartNodeChange = (nextId) => {
     const resolvedId = nextId || null;
+    if (resolvedId && resolvedId === endNodeId) {
+      setStatusNotice(
+        "Titik Start dan Goal tidak boleh sama. Pilih titik lain atau gunakan tombol Tukar.",
+      );
+      return;
+    }
     setStartNodeId(resolvedId);
     if (ucsResult?.success && ucsResult.route.startNodeId !== resolvedId) {
       markRouteStale();
@@ -186,6 +199,12 @@ export default function App() {
 
   const handleEndNodeChange = (nextId) => {
     const resolvedId = nextId || null;
+    if (resolvedId && resolvedId === startNodeId) {
+      setStatusNotice(
+        "Titik Goal dan Start tidak boleh sama. Pilih titik lain atau gunakan tombol Tukar.",
+      );
+      return;
+    }
     setEndNodeId(resolvedId);
     if (ucsResult?.success && ucsResult.route.endNodeId !== resolvedId) {
       markRouteStale();
@@ -258,11 +277,28 @@ export default function App() {
 
   const handleUpdateNode = (nodeId, updates) => {
     const prevNode = nodes.find((n) => n.id === nodeId);
-    const nameChanged = prevNode && prevNode.name !== updates.name;
+    if (!prevNode) return;
 
-    setNodes((prev) =>
-      prev.map((n) => (n.id === nodeId ? { ...n, ...updates } : n)),
-    );
+    const nextName =
+      updates.name !== undefined ? updates.name : prevNode.name;
+    const nextLat = Number.isFinite(updates.lat) ? updates.lat : prevNode.lat;
+    const nextLng = Number.isFinite(updates.lng) ? updates.lng : prevNode.lng;
+
+    const nameChanged = prevNode.name !== nextName;
+    const coordChanged =
+      Math.abs(nextLat - prevNode.lat) > 1e-7 ||
+      Math.abs(nextLng - prevNode.lng) > 1e-7;
+
+    const updatedNode = {
+      ...prevNode,
+      ...updates,
+      name: nextName,
+      lat: nextLat,
+      lng: nextLng,
+    };
+
+    const nextNodes = nodes.map((n) => (n.id === nodeId ? updatedNode : n));
+    setNodes(nextNodes);
 
     if (nameChanged && ucsResult?.success) {
       setUcsResult((prev) => {
@@ -271,32 +307,32 @@ export default function App() {
           ...prev,
           startState:
             prev.startState?.nodeId === nodeId
-              ? { ...prev.startState, nodeName: updates.name, label: updates.name }
+              ? { ...prev.startState, nodeName: nextName, label: nextName }
               : prev.startState,
           endState:
             prev.endState?.nodeId === nodeId
-              ? { ...prev.endState, nodeName: updates.name, label: updates.name }
+              ? { ...prev.endState, nodeName: nextName, label: nextName }
               : prev.endState,
           route: {
             ...prev.route,
             pathNodes: prev.route.pathNodes.map((n) =>
-              n.id === nodeId ? { ...n, name: updates.name } : n,
+              n.id === nodeId ? { ...n, name: nextName } : n,
             ),
           },
           traceLogs: prev.traceLogs.map((entry) =>
             entry.nodeId === nodeId
-              ? { ...entry, nodeName: updates.name }
+              ? { ...entry, nodeName: nextName }
               : entry,
           ),
           playbackFrames: prev.playbackFrames.map((frame) => ({
             ...frame,
-            nodeName: frame.nodeId === nodeId ? updates.name : frame.nodeName,
+            nodeName: frame.nodeId === nodeId ? nextName : frame.nodeName,
             evaluatedNeighbors: frame.evaluatedNeighbors.map((nb) =>
-              nb.toNodeId === nodeId ? { ...nb, toNodeName: updates.name } : nb,
+              nb.toNodeId === nodeId ? { ...nb, toNodeName: nextName } : nb,
             ),
             topOpenQueue: frame.topOpenQueue.map((item) =>
               item.nodeId === nodeId
-                ? { ...item, nodeName: updates.name }
+                ? { ...item, nodeName: nextName }
                 : item,
             ),
           })),
@@ -305,7 +341,113 @@ export default function App() {
     }
 
     setActivePreset(null);
-    setStatusNotice(`Titik "${updates.name}" diperbarui.`);
+
+    if (!coordChanged) {
+      setStatusNotice(`Titik "${nextName}" diperbarui.`);
+      return;
+    }
+
+    const nextNodeMap = new Map(nextNodes.map((n) => [n.id, n]));
+    const connectedEdges = edges.filter(
+      (e) => e.from === nodeId || e.to === nodeId,
+    );
+
+    const reqVersions = new Map();
+    for (const edge of connectedEdges) {
+      reqVersions.set(edge.id, bumpEdgeReqVersion(edge.id));
+    }
+
+    if (connectedEdges.length > 0) {
+      setEdges((prevEdges) =>
+        prevEdges.map((edge) => {
+          if (edge.from !== nodeId && edge.to !== nodeId) return edge;
+          const fromNode = nextNodeMap.get(edge.from);
+          const toNode = nextNodeMap.get(edge.to);
+          if (!fromNode || !toNode) return edge;
+          const distanceKm = estimateRoadDistanceKm(
+            fromNode.lat,
+            fromNode.lng,
+            toNode.lat,
+            toNode.lng,
+          );
+          const durationMin = estimateDurationMin(distanceKm);
+          return {
+            ...edge,
+            distanceKm,
+            durationMin,
+            isManual: false,
+            geometry: null,
+            isRoadSnapped: false,
+          };
+        }),
+      );
+    }
+
+    markRouteStale();
+
+    const coordLabel = `${nextLat.toFixed(4)}, ${nextLng.toFixed(4)}`;
+
+    if (connectedEdges.length === 0) {
+      setStatusNotice(`Lokasi "${nextName}" dipindahkan ke ${coordLabel}.`);
+      return;
+    }
+
+    if (!followRoads) {
+      setStatusNotice(
+        `Lokasi "${nextName}" dipindahkan ke ${coordLabel} — ${connectedEdges.length} jalur diperbarui.`,
+      );
+      return;
+    }
+
+    setStatusNotice(
+      `Lokasi "${nextName}" dipindahkan ke ${coordLabel}. Menyesuaikan ${connectedEdges.length} jalur jalan...`,
+    );
+
+    Promise.all(
+      connectedEdges.map(async (edge) => {
+        const fromNode = nextNodeMap.get(edge.from);
+        const toNode = nextNodeMap.get(edge.to);
+        if (!fromNode || !toNode) return { edgeId: edge.id, road: null };
+        const road = await fetchRoadSegment(fromNode, toNode);
+        return { edgeId: edge.id, road };
+      }),
+    ).then((results) => {
+      const validUpdates = new Map();
+      for (const { edgeId, road } of results) {
+        const expectedVer = reqVersions.get(edgeId);
+        if (
+          road &&
+          expectedVer !== undefined &&
+          edgeReqVersionRef.current.get(edgeId) === expectedVer
+        ) {
+          validUpdates.set(edgeId, road);
+        }
+      }
+
+      if (validUpdates.size === 0) return;
+
+      setEdges((currEdges) =>
+        currEdges.map((edge) => {
+          const road = validUpdates.get(edge.id);
+          if (!road) return edge;
+          return {
+            ...edge,
+            geometry: road.geometry,
+            isRoadSnapped: true,
+            ...(edge.isManual
+              ? {}
+              : {
+                  distanceKm: road.distanceKm,
+                  durationMin: road.durationMin,
+                }),
+          };
+        }),
+      );
+
+      setStatusNotice(
+        `Lokasi "${nextName}" dipindahkan ke ${coordLabel} — ${validUpdates.size} jalur disesuaikan ke jalan raya.`,
+      );
+    });
   };
 
   const handleDeleteNode = (nodeId) => {
@@ -388,7 +530,9 @@ export default function App() {
       `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat (${formatDistanceKm(distanceKm)}). Menyesuaikan ruas jalan OSRM...`,
     );
 
+    const reqVer = bumpEdgeReqVersion(edgeId);
     fetchRoadSegment(fromNode, toNode).then((road) => {
+      if (edgeReqVersionRef.current.get(edgeId) !== reqVer) return;
       if (!road) {
         setStatusNotice(
           `Jalur ${fromNode.name} ↔ ${toNode.name} memakai estimasi kelokan jalan (${formatDistanceKm(distanceKm)}, ${formatDurationMin(durationMin)}).`,

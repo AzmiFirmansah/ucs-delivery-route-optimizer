@@ -16,7 +16,12 @@ function buildPresetEdges(presetKey, nodes, connections) {
   const roadMap = PRESET_ROAD_GEOMETRIES[presetKey] ?? {};
 
   return connections.map(
-    ([fromId, toId, roadFactor = DEFAULT_ROAD_TORTUOSITY_FACTOR, trafficMultiplier = 1.0]) => {
+    ([
+      fromId,
+      toId,
+      roadFactor = DEFAULT_ROAD_TORTUOSITY_FACTOR,
+      trafficMultiplier = 1.0,
+    ]) => {
       const a = nodeMap.get(fromId);
       const b = nodeMap.get(toId);
       const id = createEdgeId(fromId, toId);
@@ -28,7 +33,9 @@ function buildPresetEdges(presetKey, nodes, connections) {
         : Number((straightKm * Math.max(1.25, roadFactor)).toFixed(2));
       const durationMin = bakedRoad?.durationMin
         ? Number(bakedRoad.durationMin.toFixed(1))
-        : Number((estimateDurationMin(distanceKm) * trafficMultiplier).toFixed(1));
+        : Number(
+            (estimateDurationMin(distanceKm) * trafficMultiplier).toFixed(1),
+          );
 
       return {
         id,
@@ -50,15 +57,15 @@ function buildPresetEdges(presetKey, nodes, connections) {
 const SMALL_NODES = [
   {
     id: "depot",
-    name: "UNIBA (Pakupatan)",
-    lat: -6.1154,
-    lng: 106.1704,
+    name: "Kampus UNIBA",
+    lat: -6.1205,
+    lng: 106.1912,
   },
   {
     id: "stop-1",
-    name: "Terminal Pakupatan",
-    lat: -6.1202,
-    lng: 106.1912,
+    name: "Cimuncang",
+    lat: -6.1122,
+    lng: 106.1656,
   },
   {
     id: "stop-2",
@@ -75,8 +82,8 @@ const SMALL_NODES = [
   {
     id: "stop-4",
     name: "Cipocok Jaya",
-    lat: -6.1356,
-    lng: 106.1662,
+    lat: -6.1336,
+    lng: 106.1746,
   },
 ];
 
@@ -97,15 +104,15 @@ const SMALL_CONNECTIONS = [
 const LARGE_NODES = [
   {
     id: "depot",
-    name: "UNIBA (Pakupatan)",
-    lat: -6.1154,
-    lng: 106.1704,
+    name: "Kampus UNIBA",
+    lat: -6.1205,
+    lng: 106.1912,
   },
   {
     id: "stop-1",
-    name: "Terminal Pakupatan",
-    lat: -6.1202,
-    lng: 106.1912,
+    name: "Cimuncang",
+    lat: -6.1122,
+    lng: 106.1656,
   },
   {
     id: "stop-2",
@@ -127,9 +134,9 @@ const LARGE_NODES = [
   },
   {
     id: "stop-5",
-    name: "Taktakan (Drangong)",
-    lat: -6.1088,
-    lng: 106.1245,
+    name: "Kelanggaran",
+    lat: -6.1136,
+    lng: 106.1206,
   },
   {
     id: "stop-6",
@@ -140,8 +147,8 @@ const LARGE_NODES = [
   {
     id: "stop-7",
     name: "Cipocok Jaya",
-    lat: -6.1356,
-    lng: 106.1662,
+    lat: -6.1336,
+    lng: 106.1746,
   },
 ];
 
@@ -168,8 +175,8 @@ export const PRESETS = {
     key: "small",
     name: "Skenario Kecil (Kota Serang)",
     nodeCount: SMALL_NODES.length,
-    defaultStartId: "stop-1",
-    defaultEndId: "stop-3",
+    defaultStartId: "depot",
+    defaultEndId: "stop-2",
     nodes: SMALL_NODES,
     edges: buildPresetEdges("small", SMALL_NODES, SMALL_CONNECTIONS),
   },
@@ -177,8 +184,8 @@ export const PRESETS = {
     key: "large",
     name: "Skenario Besar (Serang Raya)",
     nodeCount: LARGE_NODES.length,
-    defaultStartId: "stop-2",
-    defaultEndId: "stop-5",
+    defaultStartId: "stop-5",
+    defaultEndId: "depot",
     nodes: LARGE_NODES,
     edges: buildPresetEdges("large", LARGE_NODES, LARGE_CONNECTIONS),
   },

@@ -318,8 +318,13 @@ export default function RightInspector({
                   <option value="">Belum ada titik</option>
                 ) : (
                   nodes.map((node) => (
-                    <option key={node.id} value={node.id}>
+                    <option
+                      key={node.id}
+                      value={node.id}
+                      disabled={node.id === endNodeId}
+                    >
                       {node.name}
+                      {node.id === endNodeId ? " (Goal)" : ""}
                     </option>
                   ))
                 )}
@@ -348,8 +353,13 @@ export default function RightInspector({
                   <option value="">Belum ada titik</option>
                 ) : (
                   nodes.map((node) => (
-                    <option key={node.id} value={node.id}>
+                    <option
+                      key={node.id}
+                      value={node.id}
+                      disabled={node.id === startNodeId}
+                    >
                       {node.name}
+                      {node.id === startNodeId ? " (Start)" : ""}
                     </option>
                   ))
                 )}

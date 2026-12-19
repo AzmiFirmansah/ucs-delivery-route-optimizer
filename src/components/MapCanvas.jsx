@@ -11,15 +11,16 @@ import {
   useMapEvents,
 } from "react-leaflet";
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
+  Crosshair,
   Eye,
   EyeOff,
   Flag,
   GitBranch,
   MapPin,
+  Move,
   Pause,
   Play,
   RotateCcw,
@@ -48,8 +49,14 @@ const MAP_MODES = [
   {
     id: "add-node",
     label: "Tambah Titik",
-    hint: "Klik peta untuk menambah titik lokasi pada graph",
+    hint: "Klik peta untuk menambah titik lokasi (atau geser titik untuk memindah)",
     icon: MapPin,
+  },
+  {
+    id: "move-node",
+    label: "Pindah Titik",
+    hint: "Klik titik lokasi lalu klik posisi baru di peta (atau geser langsung)",
+    icon: Move,
   },
   {
     id: "connect-edge",
@@ -77,6 +84,7 @@ function createNodeIcon({
   isOnOptimalPath,
   isConnectSource,
   isSelected,
+  isRelocatingTarget,
   isActiveSearchNode,
 }) {
   const hasStep = Number.isInteger(stepOrder);
@@ -89,15 +97,17 @@ function createNodeIcon({
 
   const ringStyle = isActiveSearchNode
     ? "box-shadow: 0 0 0 4px rgba(239,68,68,0.42), 0 0 0 2px #EF4444, 0 2px 8px rgba(0,0,0,0.55);"
-    : isConnectSource
-      ? "box-shadow: 0 0 0 3px #EF4444, 0 2px 6px rgba(0,0,0,0.5);"
-      : isSelected
-        ? "box-shadow: 0 0 0 3px #F5F0EE, 0 2px 6px rgba(0,0,0,0.5);"
-        : isEndNode
-          ? "box-shadow: 0 0 0 2.5px #DC2626, 0 2px 6px rgba(0,0,0,0.5);"
-          : isOnOptimalPath
-            ? "box-shadow: 0 0 0 2px #EF4444, 0 2px 6px rgba(0,0,0,0.45);"
-            : "box-shadow: 0 2px 6px rgba(0,0,0,0.45);";
+    : isRelocatingTarget
+      ? "box-shadow: 0 0 0 2.5px #DC2626, 0 0 0 5px rgba(245,240,238,0.88), 0 2px 8px rgba(0,0,0,0.55);"
+      : isConnectSource
+        ? "box-shadow: 0 0 0 3px #EF4444, 0 2px 6px rgba(0,0,0,0.5);"
+        : isSelected
+          ? "box-shadow: 0 0 0 3px #F5F0EE, 0 2px 6px rgba(0,0,0,0.5);"
+          : isEndNode
+            ? "box-shadow: 0 0 0 2.5px #DC2626, 0 2px 6px rgba(0,0,0,0.5);"
+            : isOnOptimalPath
+              ? "box-shadow: 0 0 0 2px #EF4444, 0 2px 6px rgba(0,0,0,0.45);"
+              : "box-shadow: 0 2px 6px rgba(0,0,0,0.45);";
 
   const size = isStartNode || isEndNode ? 30 : 28;
   const fontSize = isStartNode || isEndNode ? 12 : 11;
@@ -220,18 +230,18 @@ const pendingPinIcon = L.divIcon({
   "></div>`,
 });
 
-function MapInteractionLayer({ activeMode, onMapClick }) {
+function MapInteractionLayer({ useCrosshair, onMapClick }) {
   const map = useMap();
 
   useEffect(() => {
     const container = map.getContainer();
-    if (activeMode === "add-node") {
+    if (useCrosshair) {
       container.classList.add("map-cursor-crosshair");
     } else {
       container.classList.remove("map-cursor-crosshair");
     }
     return () => container.classList.remove("map-cursor-crosshair");
-  }, [map, activeMode]);
+  }, [map, useCrosshair]);
 
   useMapEvents({
     click(e) {
@@ -316,6 +326,7 @@ export default function MapCanvas({
 
   const [connectSourceId, setConnectSourceId] = useState(null);
   const [selectedNodeId, setSelectedNodeId] = useState(null);
+  const [isPickingNodeCoord, setIsPickingNodeCoord] = useState(false);
   const [showStepDetails, setShowStepDetails] = useState(false);
 
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
@@ -419,10 +430,55 @@ export default function MapCanvas({
     activeMode === "connect-edge" ? connectSourceId : null;
   const activePendingNodeCoord =
     activeMode === "add-node" ? pendingNodeCoord : null;
+  const isRelocatingSelectedNode =
+    Boolean(selectedNode) &&
+    (isPickingNodeCoord || activeMode === "move-node");
+  const useCrosshairCursor =
+    isRelocatingSelectedNode || activeMode === "add-node";
+
+  useEffect(() => {
+    if (!isPickingNodeCoord) return undefined;
+    const handleKeyDown = (event) => {
+      if (event.key === "Escape") {
+        setIsPickingNodeCoord(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isPickingNodeCoord]);
+
+  const handleSelectModeInternal = (nextMode) => {
+    setIsPickingNodeCoord(false);
+    setPendingNodeCoord(null);
+    if (nextMode === "connect-edge") {
+      setSelectedNodeId(null);
+    } else {
+      setConnectSourceId(null);
+    }
+    onSelectMode(nextMode);
+  };
 
   const handleMapClick = (latlng) => {
+    if (isRelocatingSelectedNode && selectedNode) {
+      onUpdateNode(selectedNode.id, {
+        lat: Number(latlng.lat.toFixed(5)),
+        lng: Number(latlng.lng.toFixed(5)),
+      });
+      if (isPickingNodeCoord && activeMode !== "move-node") {
+        setIsPickingNodeCoord(false);
+      }
+      return;
+    }
+
+    if (activeMode === "move-node") {
+      setPendingNodeCoord(null);
+      onSelectEdge(null);
+      return;
+    }
+
     if (activeMode === "add-node") {
       setSelectedNodeId(null);
+      setIsPickingNodeCoord(false);
       onSelectEdge(null);
       setPendingNodeCoord({ lat: latlng.lat, lng: latlng.lng });
       setNewNodeName(`Titik ${nodes.length + 1}`);
@@ -432,6 +488,7 @@ export default function MapCanvas({
     setPendingNodeCoord(null);
     setConnectSourceId(null);
     setSelectedNodeId(null);
+    setIsPickingNodeCoord(false);
     onSelectEdge(null);
   };
 
@@ -439,6 +496,7 @@ export default function MapCanvas({
     if (activeMode === "connect-edge") {
       setPendingNodeCoord(null);
       setSelectedNodeId(null);
+      setIsPickingNodeCoord(false);
 
       if (!activeConnectSourceId) {
         setConnectSourceId(node.id);
@@ -456,6 +514,7 @@ export default function MapCanvas({
     }
 
     setPendingNodeCoord(null);
+    setIsPickingNodeCoord(false);
     onSelectEdge(null);
     setSelectedNodeId(node.id);
   };
@@ -499,7 +558,7 @@ export default function MapCanvas({
           />
           <ZoomControl position="bottomright" />
           <MapInteractionLayer
-            activeMode={activeMode}
+            useCrosshair={useCrosshairCursor}
             onMapClick={handleMapClick}
           />
           <FitBoundsController nodes={nodes} fitTrigger={fitTrigger} />
@@ -547,7 +606,7 @@ export default function MapCanvas({
 
             return (
               <Fragment
-                key={`${edge.id}-${criterionMode}-${edge.distanceKm}-${edge.durationMin}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
+                key={`${edge.id}-${fromNode.lat.toFixed(4)},${fromNode.lng.toFixed(4)}-${toNode.lat.toFixed(4)},${toNode.lng.toFixed(4)}-${criterionMode}-${edge.distanceKm}-${edge.durationMin}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
               >
                 {!isOptimal && (
                   <Polyline
@@ -607,6 +666,7 @@ export default function MapCanvas({
                       L.DomEvent.stopPropagation(e);
                       setPendingNodeCoord(null);
                       setSelectedNodeId(null);
+                      setIsPickingNodeCoord(false);
                       onSelectEdge(edge.id);
                     },
                   }}
@@ -708,6 +768,7 @@ export default function MapCanvas({
                         L.DomEvent.stopPropagation(e);
                         setPendingNodeCoord(null);
                         setSelectedNodeId(null);
+                        setIsPickingNodeCoord(false);
                         onSelectEdge(seg.edgeId);
                       },
                     }}
@@ -737,6 +798,8 @@ export default function MapCanvas({
             const badgeText = String(nodeIndexMap.get(node.id) ?? "");
             const isConnectSource = activeConnectSourceId === node.id;
             const isSelected = selectedNodeId === node.id;
+            const isRelocatingTarget =
+              isSelected && (isPickingNodeCoord || activeMode === "move-node");
             const isActiveSearchNode =
               isExploringPlayback && activeFrame?.nodeId === node.id;
 
@@ -744,14 +807,17 @@ export default function MapCanvas({
               <Marker
                 key={`${node.id}-${node.name}-${stepOrder ?? "none"}-${isStartNode ? "s" : ""}-${isEndNode ? "e" : ""}-${isOnOptimalPath ? "opt" : "bg"}-${isActiveSearchNode ? "scan" : "idle"}`}
                 position={[node.lat, node.lng]}
+                draggable={activeMode !== "connect-edge"}
                 zIndexOffset={
                   isActiveSearchNode
                     ? 900
-                    : isStartNode || isEndNode
-                      ? 820
-                      : isOnOptimalPath
-                        ? 780
-                        : 700
+                    : isRelocatingTarget
+                      ? 860
+                      : isStartNode || isEndNode
+                        ? 820
+                        : isOnOptimalPath
+                          ? 780
+                          : 700
                 }
                 icon={createNodeIcon({
                   badgeText,
@@ -762,12 +828,25 @@ export default function MapCanvas({
                   isOnOptimalPath,
                   isConnectSource,
                   isSelected,
+                  isRelocatingTarget,
                   isActiveSearchNode,
                 })}
                 eventHandlers={{
                   click: (e) => {
                     L.DomEvent.stopPropagation(e);
                     handleNodeClick(node);
+                  },
+                  dragend: (e) => {
+                    const pos = e.target.getLatLng();
+                    if (!pos) return;
+                    setPendingNodeCoord(null);
+                    setIsPickingNodeCoord(false);
+                    onSelectEdge(null);
+                    setSelectedNodeId(node.id);
+                    onUpdateNode(node.id, {
+                      lat: Number(pos.lat.toFixed(5)),
+                      lng: Number(pos.lng.toFixed(5)),
+                    });
                   },
                 }}
               >
@@ -808,7 +887,7 @@ export default function MapCanvas({
                   type="button"
                   role="radio"
                   aria-checked={isActive}
-                  onClick={() => onSelectMode(mode.id)}
+                  onClick={() => handleSelectModeInternal(mode.id)}
                   className={`h-8 px-2.5 rounded-[3px] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors duration-150 cursor-pointer ${
                     isActive
                       ? "bg-[#991B1B] text-[#FAF8F6]"
@@ -823,7 +902,15 @@ export default function MapCanvas({
           </div>
 
           <div className="px-2.5 py-1 rounded-[3px] bg-[#141111]/95 border border-[#332B2B] text-[11px] text-[#B3A6A2] shadow-sm">
-            {activeMode === "connect-edge" && connectSourceNode ? (
+            {isRelocatingSelectedNode && selectedNode ? (
+              <span>
+                Pindah:{" "}
+                <strong className="font-semibold text-[#FCA5A5]">
+                  {selectedNode.name}
+                </strong>{" "}
+                — klik lokasi baru di peta (atau geser titik)
+              </span>
+            ) : activeMode === "connect-edge" && connectSourceNode ? (
               <span>
                 Asal:{" "}
                 <strong className="font-semibold text-[#FCA5A5]">
@@ -1096,24 +1183,37 @@ export default function MapCanvas({
           />
         )}
 
-        {/* Floating Inline Inspector: Edit / Hapus Node */}
+        {/* Floating Inline Inspector: Edit / Pindah / Hapus Node */}
         {selectedNode && !selectedEdge && !activePendingNodeCoord && (
           <NodeEditorPanel
             key={selectedNode.id}
             node={selectedNode}
             isStartNode={selectedNode.id === startNodeId}
             isEndNode={selectedNode.id === endNodeId}
+            isRelocating={isRelocatingSelectedNode}
+            onToggleRelocate={() => {
+              if (activeMode === "move-node") {
+                handleSelectModeInternal("add-node");
+              } else {
+                setIsPickingNodeCoord((prev) => !prev);
+              }
+            }}
             onSetAsStart={() => onStartNodeChange?.(selectedNode.id)}
             onSetAsEnd={() => onEndNodeChange?.(selectedNode.id)}
             onSave={(updates) => {
               onUpdateNode(selectedNode.id, updates);
+              setIsPickingNodeCoord(false);
               setSelectedNodeId(null);
             }}
             onDelete={() => {
               onDeleteNode(selectedNode.id);
+              setIsPickingNodeCoord(false);
               setSelectedNodeId(null);
             }}
-            onClose={() => setSelectedNodeId(null)}
+            onClose={() => {
+              setIsPickingNodeCoord(false);
+              setSelectedNodeId(null);
+            }}
           />
         )}
       </div>
@@ -1477,22 +1577,91 @@ function EdgeEditorPanel({
   );
 }
 
+function formatCoordInput(val) {
+  if (!Number.isFinite(val)) return "";
+  const rounded5 = Number(val.toFixed(5));
+  const rounded4 = Number(val.toFixed(4));
+  return rounded5 === rounded4 ? val.toFixed(4) : val.toFixed(5);
+}
+
 function NodeEditorPanel({
   node,
   isStartNode,
   isEndNode,
+  isRelocating = false,
+  onToggleRelocate,
   onSetAsStart,
   onSetAsEnd,
   onSave,
   onDelete,
   onClose,
 }) {
+  const coordSyncKey = `${node.lat},${node.lng}`;
   const [nameInput, setNameInput] = useState(node.name);
+  const [coordDraft, setCoordDraft] = useState(null);
+  const [coordError, setCoordError] = useState("");
+
+  const latInput =
+    coordDraft?.syncKey === coordSyncKey
+      ? coordDraft.lat
+      : formatCoordInput(node.lat);
+  const lngInput =
+    coordDraft?.syncKey === coordSyncKey
+      ? coordDraft.lng
+      : formatCoordInput(node.lng);
+
+  const handleCoordPaste = (e) => {
+    const rawText = e.clipboardData?.getData("text") ?? "";
+    const cleaned = rawText.trim().replace(/^[([\s]+|[)\]\s]+$/g, "");
+    const parts = cleaned.split(/[\s,;]+/).filter(Boolean);
+    if (parts.length >= 2) {
+      const maybeLat = Number(parts[0]);
+      const maybeLng = Number(parts[1]);
+      if (
+        Number.isFinite(maybeLat) &&
+        Number.isFinite(maybeLng) &&
+        maybeLat >= -90 &&
+        maybeLat <= 90 &&
+        maybeLng >= -180 &&
+        maybeLng <= 180
+      ) {
+        e.preventDefault();
+        setCoordDraft({
+          syncKey: coordSyncKey,
+          lat: parts[0],
+          lng: parts[1],
+        });
+        setCoordError("");
+      }
+    }
+  };
 
   const handleSubmit = (e) => {
     e.preventDefault();
     const trimmedName = nameInput.trim() || node.name;
-    onSave({ name: trimmedName });
+    const parsedLat = Number(String(latInput).trim().replace(",", "."));
+    const parsedLng = Number(String(lngInput).trim().replace(",", "."));
+
+    if (
+      !Number.isFinite(parsedLat) ||
+      parsedLat < -90 ||
+      parsedLat > 90 ||
+      !Number.isFinite(parsedLng) ||
+      parsedLng < -180 ||
+      parsedLng > 180
+    ) {
+      setCoordError(
+        "Masukkan koordinat valid: Lat (-90 s.d. 90) dan Lng (-180 s.d. 180).",
+      );
+      return;
+    }
+
+    setCoordError("");
+    onSave({
+      name: trimmedName,
+      lat: Number(parsedLat.toFixed(5)),
+      lng: Number(parsedLng.toFixed(5)),
+    });
   };
 
   return (
@@ -1512,17 +1681,104 @@ function NodeEditorPanel({
         </button>
       </div>
       <div className="p-3.5 space-y-3">
-        <div className="font-mono text-[11px] text-[#B3A6A2] tabular-nums">
-          {node.lat.toFixed(4)}, {node.lng.toFixed(4)}
+        {/* Koordinat Langsung & Pindah via Klik Peta */}
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label
+                htmlFor="edit-node-lat"
+                className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+              >
+                Latitude
+              </label>
+              <input
+                id="edit-node-lat"
+                type="text"
+                inputMode="decimal"
+                spellCheck={false}
+                required
+                value={latInput}
+                onPaste={handleCoordPaste}
+                onChange={(e) => {
+                  setCoordDraft({
+                    syncKey: coordSyncKey,
+                    lat: e.target.value,
+                    lng: lngInput,
+                  });
+                  if (coordError) setCoordError("");
+                }}
+                placeholder="-6.1115"
+                className="w-full h-8 px-2 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919] placeholder:text-[#9E908C]"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="edit-node-lng"
+                className="block text-[11px] font-semibold text-[#F5F0EE] mb-1"
+              >
+                Longitude
+              </label>
+              <input
+                id="edit-node-lng"
+                type="text"
+                inputMode="decimal"
+                spellCheck={false}
+                required
+                value={lngInput}
+                onPaste={handleCoordPaste}
+                onChange={(e) => {
+                  setCoordDraft({
+                    syncKey: coordSyncKey,
+                    lat: latInput,
+                    lng: e.target.value,
+                  });
+                  if (coordError) setCoordError("");
+                }}
+                placeholder="106.1790"
+                className="w-full h-8 px-2 rounded-[3px] border border-[#332B2B] font-mono text-xs text-[#F5F0EE] tabular-nums bg-[#1E1919] placeholder:text-[#9E908C]"
+              />
+            </div>
+          </div>
+
+          {coordError && (
+            <p className="text-[11px] text-[#FCA5A5] leading-snug">
+              {coordError}
+            </p>
+          )}
+
+          <button
+            type="button"
+            onClick={onToggleRelocate}
+            aria-pressed={isRelocating}
+            className={`w-full h-8 px-2.5 rounded-[3px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+              isRelocating
+                ? "bg-[#2D1415] border-[#DC2626] text-[#FCA5A5]"
+                : "bg-[#1E1919] border-[#332B2B] text-[#F5F0EE] hover:bg-[#282222]"
+            }`}
+          >
+            <Crosshair className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} />
+            <span>
+              {isRelocating
+                ? "Klik Posisi Baru di Peta..."
+                : "Klik Peta untuk Pindah Lokasi"}
+            </span>
+          </button>
         </div>
+
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
+            disabled={isEndNode}
             onClick={onSetAsStart}
-            className={`h-7 px-2 rounded-[3px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+            title={
+              isEndNode
+                ? "Titik ini sedang menjadi Goal State — tidak dapat dipilih sebagai Start"
+                : "Jadikan titik ini sebagai Start State"
+            }
+            className={`h-7 px-2 rounded-[3px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors ${
               isStartNode
-                ? "bg-[#991B1B] border-[#991B1B] text-[#FAF8F6]"
-                : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE]"
+                ? "bg-[#991B1B] border-[#991B1B] text-[#FAF8F6] cursor-pointer"
+                : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-[#B3A6A2]"
             }`}
           >
             <Flag className="w-3 h-3" strokeWidth={1.75} />
@@ -1530,11 +1786,17 @@ function NodeEditorPanel({
           </button>
           <button
             type="button"
+            disabled={isStartNode}
             onClick={onSetAsEnd}
-            className={`h-7 px-2 rounded-[3px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+            title={
+              isStartNode
+                ? "Titik ini sedang menjadi Start State — tidak dapat dipilih sebagai Goal"
+                : "Jadikan titik ini sebagai Goal State"
+            }
+            className={`h-7 px-2 rounded-[3px] border text-[11px] font-semibold inline-flex items-center justify-center gap-1 transition-colors ${
               isEndNode
-                ? "bg-[#991B1B] border-[#991B1B] text-[#FAF8F6]"
-                : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE]"
+                ? "bg-[#991B1B] border-[#991B1B] text-[#FAF8F6] cursor-pointer"
+                : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:text-[#B3A6A2]"
             }`}
           >
             <MapPin className="w-3 h-3" strokeWidth={1.75} />

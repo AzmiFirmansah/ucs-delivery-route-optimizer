@@ -162,6 +162,14 @@ input[type="range"].board-scrubber::-moz-range-thumb {
   cursor: crosshair;
 }
 
+.leaflet-marker-draggable {
+  cursor: grab;
+}
+
+.leaflet-marker-draggable:active {
+  cursor: grabbing;
+}
+
 .leaflet-tooltip.edge-weight-tooltip {
   background-color: rgba(20, 17, 17, 0.94);
   border: 1px solid #3A3232;
