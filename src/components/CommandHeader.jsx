@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Bike,
+  Car,
+  Footprints,
   Info,
+  Loader2,
+  Motorbike,
   PanelRightClose,
   PanelRightOpen,
   Pause,
@@ -8,6 +13,13 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
+
+const VEHICLE_MODE_OPTIONS = [
+  { id: "driving", label: "Mobil", icon: Car },
+  { id: "motorcycle", label: "Motor", icon: Motorbike },
+  { id: "bicycle", label: "Sepeda", icon: Bike },
+  { id: "pedestrian", label: "Jalan Kaki", icon: Footprints },
+];
 
 const GROUP_MEMBERS = [
   "Restu Azmi",
@@ -22,6 +34,9 @@ export default function CommandHeader({
   activePreset,
   onLoadPreset,
   onResetGraph,
+  vehicleMode = "driving",
+  onChangeVehicleMode,
+  isSyncingRoads = false,
   onRunUCS,
   isAnimating = false,
   onPauseAnimation,
@@ -106,7 +121,9 @@ export default function CommandHeader({
             <span>Skenario Kecil</span>
             <span
               className={`font-mono text-[10px] tabular-nums ${
-                activePreset === "small" ? "text-[#FCA5A5]" : "text-[#F5D0D0]/80"
+                activePreset === "small"
+                  ? "text-[#FCA5A5]"
+                  : "text-[#F5D0D0]/80"
               }`}
             >
               5
@@ -126,7 +143,9 @@ export default function CommandHeader({
             <span>Skenario Besar</span>
             <span
               className={`font-mono text-[10px] tabular-nums ${
-                activePreset === "large" ? "text-[#FCA5A5]" : "text-[#F5D0D0]/80"
+                activePreset === "large"
+                  ? "text-[#FCA5A5]"
+                  : "text-[#F5D0D0]/80"
               }`}
             >
               8
@@ -143,6 +162,53 @@ export default function CommandHeader({
           <RotateCcw className="w-3.5 h-3.5" strokeWidth={1.75} />
           <span className="hidden md:inline">Reset</span>
         </button>
+
+        <span
+          aria-hidden="true"
+          className="h-4 w-px bg-[#B94A4A] shrink-0 hidden lg:block"
+        />
+
+        <div
+          role="group"
+          aria-label="Pilih moda kendaraan"
+          className="inline-flex items-center rounded-[4px] bg-[#7F1D1D] p-0.5 border border-[#B94A4A]/50"
+        >
+          {VEHICLE_MODE_OPTIONS.map((mode) => {
+            const Icon = mode.icon;
+            const isActive = vehicleMode === mode.id;
+            return (
+              <button
+                key={mode.id}
+                type="button"
+                onClick={() => onChangeVehicleMode?.(mode.id)}
+                aria-pressed={isActive}
+                title={`Gunakan jalur ${mode.label.toLowerCase()}`}
+                className={`h-7 px-2.5 rounded-[3px] text-xs font-semibold transition-colors duration-150 cursor-pointer inline-flex items-center gap-1.5 ${
+                  isActive
+                    ? "bg-[#141111] text-[#F5F0EE]"
+                    : "text-[#F5D0D0] hover:text-[#FAF8F6]"
+                }`}
+              >
+                <Icon
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isActive ? "text-[#FCA5A5]" : "text-[#F5D0D0]"
+                  }`}
+                  strokeWidth={1.75}
+                />
+                <span className="hidden xl:inline">{mode.label}</span>
+              </button>
+            );
+          })}
+          {isSyncingRoads && (
+            <span
+              className="px-1.5 text-[#FCA5A5] inline-flex items-center"
+              title="Menyesuaikan ruas jalan..."
+              aria-label="Menyesuaikan ruas jalan"
+            >
+              <Loader2 className="w-3.5 h-3.5 animate-spin" strokeWidth={2} />
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Primary Action & Inspector Toggle */}
@@ -161,7 +227,10 @@ export default function CommandHeader({
         >
           {isAnimating ? (
             <>
-              <Pause className="w-3.5 h-3.5 text-[#DC2626]" strokeWidth={2.25} />
+              <Pause
+                className="w-3.5 h-3.5 text-[#DC2626]"
+                strokeWidth={2.25}
+              />
               <span>Jeda Simulasi</span>
             </>
           ) : (
@@ -240,8 +309,16 @@ export default function CommandHeader({
           type="button"
           onClick={onToggleInspector}
           aria-expanded={inspectorOpen}
-          title={inspectorOpen ? "Sembunyikan panel inspektor" : "Tampilkan panel inspektor"}
-          aria-label={inspectorOpen ? "Sembunyikan panel inspektor" : "Tampilkan panel inspektor"}
+          title={
+            inspectorOpen
+              ? "Sembunyikan panel inspektor"
+              : "Tampilkan panel inspektor"
+          }
+          aria-label={
+            inspectorOpen
+              ? "Sembunyikan panel inspektor"
+              : "Tampilkan panel inspektor"
+          }
           className="w-9 h-9 rounded-[4px] border border-[#B94A4A]/70 bg-[#7F1D1D]/50 hover:bg-[#7F1D1D] text-[#FAF8F6] flex items-center justify-center transition-colors duration-150 cursor-pointer"
         >
           {inspectorOpen ? (

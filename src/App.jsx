@@ -11,7 +11,7 @@ import {
   formatDurationMin,
   getCriterionMode,
 } from "./utils/geo";
-import { fetchRoadSegment } from "./utils/roadRouting";
+import { fetchRoadSegment, getVehicleModeMeta } from "./utils/roadRouting";
 import { runShortestPathUCS } from "./algorithms/ucsAlgorithm";
 
 const DEFAULT_WEIGHTS = { w1: 1.0, w2: 0.0 };
@@ -27,6 +27,8 @@ export default function App() {
   const [fitTrigger, setFitTrigger] = useState(1);
 
   const [activeMode, setActiveMode] = useState("add-node");
+  const [vehicleMode, setVehicleMode] = useState("driving");
+  const [pendingRoadCount, setPendingRoadCount] = useState(0);
   const [showEdgeLabels, setShowEdgeLabels] = useState(true);
   const [followRoads, setFollowRoads] = useState(true);
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
@@ -69,11 +71,7 @@ export default function App() {
     if (!isAnimating || playbackFrames.length === 0) return undefined;
 
     const delayMs =
-      playbackSpeed === "slow"
-        ? 550
-        : playbackSpeed === "fast"
-          ? 120
-          : 300;
+      playbackSpeed === "slow" ? 550 : playbackSpeed === "fast" ? 120 : 300;
 
     const timer = window.setTimeout(() => {
       setFrameIndex((prev) => {
@@ -223,17 +221,136 @@ export default function App() {
   const handleLoadPreset = (presetKey) => {
     const preset = PRESETS[presetKey];
     if (!preset) return;
-    setNodes(preset.nodes.map((n) => ({ ...n })));
-    setEdges(preset.edges.map((e) => ({ ...e })));
+    const nextNodes = preset.nodes.map((n) => ({ ...n }));
+    const nextEdges = preset.edges.map((e) => ({ ...e }));
+    setNodes(nextNodes);
+    setEdges(nextEdges);
     setStartNodeId(preset.defaultStartId);
     setEndNodeId(preset.defaultEndId);
     setActivePreset(presetKey);
     setSelectedEdgeId(null);
     clearUcsResult();
     setFitTrigger((prev) => prev + 1);
+
+    if (followRoads && vehicleMode !== "driving") {
+      syncEdgesWithVehicleMode(
+        nextNodes,
+        nextEdges,
+        vehicleMode,
+        `${preset.name} dimuat`,
+      );
+      return;
+    }
+
     setStatusNotice(
       `${preset.name} dimuat (${preset.nodes.length} titik, ${preset.edges.length} jalur).`,
     );
+  };
+
+  const syncEdgesWithVehicleMode = (
+    targetNodes,
+    targetEdges,
+    nextMode,
+    prefixMessage = null,
+  ) => {
+    const modeMeta = getVehicleModeMeta(nextMode);
+    if (targetEdges.length === 0) {
+      setStatusNotice(`Moda kendaraan diubah ke ${modeMeta.label}.`);
+      return;
+    }
+
+    const nodeMap = new Map(targetNodes.map((n) => [n.id, n]));
+    const reqVersions = new Map();
+    for (const edge of targetEdges) {
+      reqVersions.set(edge.id, bumpEdgeReqVersion(edge.id));
+    }
+
+    setPendingRoadCount((c) => c + 1);
+    setStatusNotice(
+      prefixMessage
+        ? `${prefixMessage}. Menyesuaikan ${targetEdges.length} jalur untuk ${modeMeta.label}...`
+        : `Menyesuaikan ${targetEdges.length} jalur untuk moda ${modeMeta.label}...`,
+    );
+
+    Promise.all(
+      targetEdges.map(async (edge) => {
+        const fromNode = nodeMap.get(edge.from);
+        const toNode = nodeMap.get(edge.to);
+        if (!fromNode || !toNode) return { edgeId: edge.id, road: null };
+        const road = await fetchRoadSegment(fromNode, toNode, {
+          vehicleMode: nextMode,
+        });
+        return { edgeId: edge.id, road };
+      }),
+    )
+      .then((results) => {
+        const roadByEdgeId = new Map();
+        let snappedCount = 0;
+
+        for (const { edgeId, road } of results) {
+          const expectedVer = reqVersions.get(edgeId);
+          if (
+            expectedVer !== undefined &&
+            edgeReqVersionRef.current.get(edgeId) === expectedVer
+          ) {
+            roadByEdgeId.set(edgeId, road);
+            if (road) snappedCount += 1;
+          }
+        }
+
+        if (roadByEdgeId.size === 0) return;
+
+        setEdges((currEdges) =>
+          currEdges.map((edge) => {
+            if (!roadByEdgeId.has(edge.id)) return edge;
+            const road = roadByEdgeId.get(edge.id);
+            if (road) {
+              return {
+                ...edge,
+                geometry: road.geometry,
+                isRoadSnapped: true,
+                ...(edge.isManual
+                  ? {}
+                  : {
+                      distanceKm: road.distanceKm,
+                      durationMin: road.durationMin,
+                    }),
+              };
+            }
+            if (edge.isManual) return edge;
+            return {
+              ...edge,
+              durationMin: estimateDurationMin(
+                edge.distanceKm,
+                modeMeta.fallbackSpeedKmh,
+              ),
+            };
+          }),
+        );
+
+        setStatusNotice(
+          snappedCount > 0
+            ? `${snappedCount} jalur disesuaikan ke rute nyata ${modeMeta.label}.`
+            : `Moda ${modeMeta.label} aktif (menggunakan estimasi kecepatan lokal).`,
+        );
+      })
+      .finally(() => {
+        setPendingRoadCount((c) => Math.max(0, c - 1));
+      });
+  };
+
+  const handleChangeVehicleMode = (nextMode) => {
+    if (!nextMode || nextMode === vehicleMode) return;
+    const modeMeta = getVehicleModeMeta(nextMode);
+    setVehicleMode(nextMode);
+    markRouteStale();
+
+    if (!followRoads || edges.length === 0) {
+      setStatusNotice(`Moda kendaraan diubah ke ${modeMeta.label}.`);
+      return;
+    }
+
+    syncEdgesWithVehicleMode(nodes, edges, nextMode);
   };
 
   const handleResetGraph = () => {
@@ -245,7 +362,9 @@ export default function App() {
     setSelectedEdgeId(null);
     clearUcsResult();
     setActiveMode("add-node");
-    setStatusNotice("Graph dikosongkan. Klik peta untuk menambah titik lokasi.");
+    setStatusNotice(
+      "Graph dikosongkan. Klik peta untuk menambah titik lokasi.",
+    );
   };
 
   const handleAddNode = (nodeData) => {
@@ -279,8 +398,7 @@ export default function App() {
     const prevNode = nodes.find((n) => n.id === nodeId);
     if (!prevNode) return;
 
-    const nextName =
-      updates.name !== undefined ? updates.name : prevNode.name;
+    const nextName = updates.name !== undefined ? updates.name : prevNode.name;
     const nextLat = Number.isFinite(updates.lat) ? updates.lat : prevNode.lat;
     const nextLng = Number.isFinite(updates.lng) ? updates.lng : prevNode.lng;
 
@@ -320,9 +438,7 @@ export default function App() {
             ),
           },
           traceLogs: prev.traceLogs.map((entry) =>
-            entry.nodeId === nodeId
-              ? { ...entry, nodeName: nextName }
-              : entry,
+            entry.nodeId === nodeId ? { ...entry, nodeName: nextName } : entry,
           ),
           playbackFrames: prev.playbackFrames.map((frame) => ({
             ...frame,
@@ -331,9 +447,7 @@ export default function App() {
               nb.toNodeId === nodeId ? { ...nb, toNodeName: nextName } : nb,
             ),
             topOpenQueue: frame.topOpenQueue.map((item) =>
-              item.nodeId === nodeId
-                ? { ...item, nodeName: nextName }
-                : item,
+              item.nodeId === nodeId ? { ...item, nodeName: nextName } : item,
             ),
           })),
         };
@@ -399,8 +513,10 @@ export default function App() {
       return;
     }
 
+    const modeMeta = getVehicleModeMeta(vehicleMode);
+    setPendingRoadCount((c) => c + 1);
     setStatusNotice(
-      `Lokasi "${nextName}" dipindahkan ke ${coordLabel}. Menyesuaikan ${connectedEdges.length} jalur jalan...`,
+      `Lokasi "${nextName}" dipindahkan ke ${coordLabel}. Menyesuaikan ${connectedEdges.length} jalur ${modeMeta.label}...`,
     );
 
     Promise.all(
@@ -408,46 +524,50 @@ export default function App() {
         const fromNode = nextNodeMap.get(edge.from);
         const toNode = nextNodeMap.get(edge.to);
         if (!fromNode || !toNode) return { edgeId: edge.id, road: null };
-        const road = await fetchRoadSegment(fromNode, toNode);
+        const road = await fetchRoadSegment(fromNode, toNode, { vehicleMode });
         return { edgeId: edge.id, road };
       }),
-    ).then((results) => {
-      const validUpdates = new Map();
-      for (const { edgeId, road } of results) {
-        const expectedVer = reqVersions.get(edgeId);
-        if (
-          road &&
-          expectedVer !== undefined &&
-          edgeReqVersionRef.current.get(edgeId) === expectedVer
-        ) {
-          validUpdates.set(edgeId, road);
+    )
+      .then((results) => {
+        const validUpdates = new Map();
+        for (const { edgeId, road } of results) {
+          const expectedVer = reqVersions.get(edgeId);
+          if (
+            road &&
+            expectedVer !== undefined &&
+            edgeReqVersionRef.current.get(edgeId) === expectedVer
+          ) {
+            validUpdates.set(edgeId, road);
+          }
         }
-      }
 
-      if (validUpdates.size === 0) return;
+        if (validUpdates.size === 0) return;
 
-      setEdges((currEdges) =>
-        currEdges.map((edge) => {
-          const road = validUpdates.get(edge.id);
-          if (!road) return edge;
-          return {
-            ...edge,
-            geometry: road.geometry,
-            isRoadSnapped: true,
-            ...(edge.isManual
-              ? {}
-              : {
-                  distanceKm: road.distanceKm,
-                  durationMin: road.durationMin,
-                }),
-          };
-        }),
-      );
+        setEdges((currEdges) =>
+          currEdges.map((edge) => {
+            const road = validUpdates.get(edge.id);
+            if (!road) return edge;
+            return {
+              ...edge,
+              geometry: road.geometry,
+              isRoadSnapped: true,
+              ...(edge.isManual
+                ? {}
+                : {
+                    distanceKm: road.distanceKm,
+                    durationMin: road.durationMin,
+                  }),
+            };
+          }),
+        );
 
-      setStatusNotice(
-        `Lokasi "${nextName}" dipindahkan ke ${coordLabel} — ${validUpdates.size} jalur disesuaikan ke jalan raya.`,
-      );
-    });
+        setStatusNotice(
+          `Lokasi "${nextName}" dipindahkan ke ${coordLabel} — ${validUpdates.size} jalur ${modeMeta.label} disesuaikan.`,
+        );
+      })
+      .finally(() => {
+        setPendingRoadCount((c) => Math.max(0, c - 1));
+      });
   };
 
   const handleDeleteNode = (nodeId) => {
@@ -466,8 +586,7 @@ export default function App() {
       setStartNodeId(nextStart?.id ?? null);
     }
     if (endNodeId === nodeId) {
-      const nextEnd =
-        remainingNodes.find((n) => n.id !== startNodeId) ?? null;
+      const nextEnd = remainingNodes.find((n) => n.id !== startNodeId) ?? null;
       setEndNodeId(nextEnd?.id ?? null);
     }
     setSelectedEdgeId(null);
@@ -495,13 +614,17 @@ export default function App() {
     const toNode = nodes.find((n) => n.id === toId);
     if (!fromNode || !toNode) return;
 
+    const modeMeta = getVehicleModeMeta(vehicleMode);
     const distanceKm = estimateRoadDistanceKm(
       fromNode.lat,
       fromNode.lng,
       toNode.lat,
       toNode.lng,
     );
-    const durationMin = estimateDurationMin(distanceKm);
+    const durationMin = estimateDurationMin(
+      distanceKm,
+      modeMeta.fallbackSpeedKmh,
+    );
 
     const newEdge = {
       id: edgeId,
@@ -526,40 +649,45 @@ export default function App() {
       return;
     }
 
+    setPendingRoadCount((c) => c + 1);
     setStatusNotice(
-      `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat (${formatDistanceKm(distanceKm)}). Menyesuaikan ruas jalan OSRM...`,
+      `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat. Mengambil rute nyata ${modeMeta.label}...`,
     );
 
     const reqVer = bumpEdgeReqVersion(edgeId);
-    fetchRoadSegment(fromNode, toNode).then((road) => {
-      if (edgeReqVersionRef.current.get(edgeId) !== reqVer) return;
-      if (!road) {
-        setStatusNotice(
-          `Jalur ${fromNode.name} ↔ ${toNode.name} memakai estimasi kelokan jalan (${formatDistanceKm(distanceKm)}, ${formatDurationMin(durationMin)}).`,
-        );
-        return;
-      }
+    fetchRoadSegment(fromNode, toNode, { vehicleMode })
+      .then((road) => {
+        if (edgeReqVersionRef.current.get(edgeId) !== reqVer) return;
+        if (!road) {
+          setStatusNotice(
+            `Jalur ${fromNode.name} ↔ ${toNode.name} memakai estimasi lokal ${modeMeta.label} (${formatDistanceKm(distanceKm)}, ${formatDurationMin(durationMin)}).`,
+          );
+          return;
+        }
 
-      setEdges((currEdges) =>
-        currEdges.map((edge) => {
-          if (edge.id !== edgeId) return edge;
-          return {
-            ...edge,
-            geometry: road.geometry,
-            isRoadSnapped: true,
-            ...(edge.isManual
-              ? {}
-              : {
-                  distanceKm: road.distanceKm,
-                  durationMin: road.durationMin,
-                }),
-          };
-        }),
-      );
-      setStatusNotice(
-        `Jalur ${fromNode.name} ↔ ${toNode.name} disesuaikan ke jalan raya (${formatDistanceKm(road.distanceKm)}, ${formatDurationMin(road.durationMin)}).`,
-      );
-    });
+        setEdges((currEdges) =>
+          currEdges.map((edge) => {
+            if (edge.id !== edgeId) return edge;
+            return {
+              ...edge,
+              geometry: road.geometry,
+              isRoadSnapped: true,
+              ...(edge.isManual
+                ? {}
+                : {
+                    distanceKm: road.distanceKm,
+                    durationMin: road.durationMin,
+                  }),
+            };
+          }),
+        );
+        setStatusNotice(
+          `Jalur ${modeMeta.label} ${fromNode.name} ↔ ${toNode.name} siap (${formatDistanceKm(road.distanceKm)}, ${formatDurationMin(road.durationMin)}).`,
+        );
+      })
+      .finally(() => {
+        setPendingRoadCount((c) => Math.max(0, c - 1));
+      });
   };
 
   const handleRecalculateEdge = async (edgeId) => {
@@ -569,26 +697,35 @@ export default function App() {
     const toNode = nodes.find((n) => n.id === targetEdge.to);
     if (!fromNode || !toNode) return null;
 
+    const modeMeta = getVehicleModeMeta(vehicleMode);
     const fallbackDist = estimateRoadDistanceKm(
       fromNode.lat,
       fromNode.lng,
       toNode.lat,
       toNode.lng,
     );
-    const fallbackDur = estimateDurationMin(fallbackDist);
+    const fallbackDur = estimateDurationMin(
+      fallbackDist,
+      modeMeta.fallbackSpeedKmh,
+    );
 
     if (followRoads) {
-      const road = await fetchRoadSegment(fromNode, toNode);
-      if (road) {
-        const updates = {
-          distanceKm: road.distanceKm,
-          durationMin: road.durationMin,
-          geometry: road.geometry,
-          isRoadSnapped: true,
-          isManual: false,
-        };
-        handleUpdateEdge(edgeId, updates);
-        return updates;
+      setPendingRoadCount((c) => c + 1);
+      try {
+        const road = await fetchRoadSegment(fromNode, toNode, { vehicleMode });
+        if (road) {
+          const updates = {
+            distanceKm: road.distanceKm,
+            durationMin: road.durationMin,
+            geometry: road.geometry,
+            isRoadSnapped: true,
+            isManual: false,
+          };
+          handleUpdateEdge(edgeId, updates);
+          return updates;
+        }
+      } finally {
+        setPendingRoadCount((c) => Math.max(0, c - 1));
       }
     }
 
@@ -733,6 +870,9 @@ export default function App() {
         activePreset={activePreset}
         onLoadPreset={handleLoadPreset}
         onResetGraph={handleResetGraph}
+        vehicleMode={vehicleMode}
+        onChangeVehicleMode={handleChangeVehicleMode}
+        isSyncingRoads={pendingRoadCount > 0}
         onRunUCS={handleRunUCS}
         isAnimating={isAnimating}
         onPauseAnimation={() => setIsAnimating(false)}
