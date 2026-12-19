@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import CommandHeader from "./components/CommandHeader";
 import MapCanvas from "./components/MapCanvas";
 import RightInspector from "./components/RightInspector";
-import { PRESETS } from "./data/presets";
 import {
   createEdgeId,
+  DEFAULT_MAP_CENTER,
   estimateDurationMin,
   estimateRoadDistanceKm,
   formatDistanceKm,
@@ -16,21 +16,21 @@ import {
   fetchRoadSegment,
   getVehicleModeMeta,
 } from "./utils/roadRouting";
+import {
+  buildRealRoadNetworkForUCS,
+  prefetchRoadAreaAround,
+} from "./utils/osmRoadGraph";
+import { reverseGeocodeCoord } from "./utils/geocoding";
 import { runShortestPathUCS } from "./algorithms/ucsAlgorithm";
 
 const DEFAULT_WEIGHTS = { w1: 1.0, w2: 0.0 };
 
 export default function App() {
-  const [nodes, setNodes] = useState(() =>
-    PRESETS.small.nodes.map((n) => ({ ...n })),
-  );
-  const [edges, setEdges] = useState(() =>
-    PRESETS.small.edges.map((e) => ({ ...e })),
-  );
-  const [activePreset, setActivePreset] = useState("small");
-  const [fitTrigger, setFitTrigger] = useState(1);
+  const [nodes, setNodes] = useState([]);
+  const [edges, setEdges] = useState([]);
+  const [fitTrigger, setFitTrigger] = useState(0);
 
-  const [activeMode, setActiveMode] = useState("add-node");
+  const [activeMode, setActiveMode] = useState("pick-start");
   const [vehicleMode, setVehicleMode] = useState("driving");
   const [pendingRoadCount, setPendingRoadCount] = useState(0);
   const [showEdgeLabels, setShowEdgeLabels] = useState(true);
@@ -41,8 +41,8 @@ export default function App() {
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [activeTab, setActiveTab] = useState("summary");
   const [weights, setWeights] = useState(DEFAULT_WEIGHTS);
-  const [startNodeId, setStartNodeId] = useState(PRESETS.small.defaultStartId);
-  const [endNodeId, setEndNodeId] = useState(PRESETS.small.defaultEndId);
+  const [startNodeId, setStartNodeId] = useState(null);
+  const [endNodeId, setEndNodeId] = useState(null);
 
   const [ucsResult, setUcsResult] = useState(null);
   const [isRouteStale, setIsRouteStale] = useState(false);
@@ -54,9 +54,24 @@ export default function App() {
   const [playbackSpeed, setPlaybackSpeed] = useState("normal");
 
   const [statusNotice, setStatusNotice] = useState(
-    "Skenario Kecil siap (5 titik). Pilih Start & Goal lalu jalankan UCS.",
+    "Cari alamat Start & Goal (atau klik peta), lalu jalankan algoritma UCS.",
   );
+  const [roadLoadState, setRoadLoadState] = useState({
+    isLoading: false,
+    message: "",
+    error: "",
+  });
   const edgeReqVersionRef = useRef(new Map());
+  const addressBuildSeqRef = useRef(0);
+  const addressAbortRef = useRef(null);
+
+  // Prefetch jaringan jalan & gang di pusat peta saat aplikasi dibuka agar pencarian di area sekitar langsung instan
+  useEffect(() => {
+    prefetchRoadAreaAround(DEFAULT_MAP_CENTER[0], DEFAULT_MAP_CENTER[1], {
+      radiusKm: 2.6,
+      vehicleMode: "driving",
+    });
+  }, []);
 
   const bumpEdgeReqVersion = (edgeId) => {
     const nextVer = (edgeReqVersionRef.current.get(edgeId) ?? 0) + 1;
@@ -223,33 +238,229 @@ export default function App() {
     markRouteStale();
   };
 
-  const handleLoadPreset = (presetKey) => {
-    const preset = PRESETS[presetKey];
-    if (!preset) return;
-    const nextNodes = preset.nodes.map((n) => ({ ...n }));
-    const nextEdges = preset.edges.map((e) => ({ ...e }));
-    setNodes(nextNodes);
-    setEdges(nextEdges);
-    setStartNodeId(preset.defaultStartId);
-    setEndNodeId(preset.defaultEndId);
-    setActivePreset(presetKey);
-    setSelectedEdgeId(null);
-    clearUcsResult();
-    setFitTrigger((prev) => prev + 1);
+  const buildPureUcsRoadGraphBetweenEndpoints = async (
+    sNode,
+    eNode,
+    modeToUse = vehicleMode,
+    { shouldFit = true } = {},
+  ) => {
+    if (!sNode || !eNode) return;
+    addressAbortRef.current?.abort();
+    const abortController = new AbortController();
+    addressAbortRef.current = abortController;
 
-    if (followRoads && vehicleMode !== "driving") {
-      syncEdgesWithVehicleMode(
-        nextNodes,
-        nextEdges,
-        vehicleMode,
-        `${preset.name} dimuat`,
+    const buildSeq = ++addressBuildSeqRef.current;
+    const modeMeta = getVehicleModeMeta(modeToUse);
+    const initialMsg = `Memuat jaringan jalan raya nyata (${modeMeta.label})...`;
+
+    setPendingRoadCount((c) => c + 1);
+    setRoadLoadState({
+      isLoading: true,
+      message: initialMsg,
+      error: "",
+    });
+    setStatusNotice(
+      `Memuat graph persimpangan jalan nyata (${modeMeta.label}) antara "${sNode.name}" & "${eNode.name}"...`,
+    );
+
+    try {
+      const built = await buildRealRoadNetworkForUCS({
+        startNode: sNode,
+        endNode: eNode,
+        vehicleMode: modeToUse,
+        signal: abortController.signal,
+        onProgress: (progressMsg) => {
+          if (addressBuildSeqRef.current !== buildSeq) return;
+          setRoadLoadState((prev) => ({
+            ...prev,
+            isLoading: true,
+            message: progressMsg,
+          }));
+          setStatusNotice(progressMsg);
+        },
+      });
+
+      if (addressBuildSeqRef.current !== buildSeq || built.aborted) return;
+
+      if (!built.success) {
+        setNodes([sNode, eNode]);
+        setEdges([]);
+        setStartNodeId(sNode.id);
+        setEndNodeId(eNode.id);
+        setRoadLoadState({
+          isLoading: false,
+          message: "",
+          error:
+            built.error ||
+            "Gagal memuat data jalan nyata OpenStreetMap. Silakan klik Muat Ulang Jalan.",
+        });
+        setStatusNotice(
+          built.error || "Gagal memuat data jalan nyata. Klik Muat Ulang Jalan.",
+        );
+        return;
+      }
+
+      setNodes((currNodes) => {
+        // Pertahankan nama hasil reverse-geocoding terbaru jika sudah selesai sewaktu jalan dimuat
+        const currStart = currNodes.find((n) => n.id === sNode.id);
+        const currEnd = currNodes.find((n) => n.id === eNode.id);
+        return built.nodes.map((n) => {
+          if (n.id === sNode.id && currStart) {
+            return {
+              ...n,
+              name: currStart.name,
+              fullAddress: currStart.fullAddress,
+            };
+          }
+          if (n.id === eNode.id && currEnd) {
+            return {
+              ...n,
+              name: currEnd.name,
+              fullAddress: currEnd.fullAddress,
+            };
+          }
+          return n;
+        });
+      });
+      setEdges(built.edges);
+      setStartNodeId(sNode.id);
+      setEndNodeId(eNode.id);
+      setRoadLoadState({
+        isLoading: false,
+        message: "",
+        error: "",
+      });
+      if (shouldFit) setFitTrigger((prev) => prev + 1);
+
+      const junctionTotal = Math.max(0, built.nodes.length - 2);
+      setStatusNotice(
+        `Jaringan jalan nyata siap (${junctionTotal} persimpangan, ${built.edges.length} ruas jalan). Klik "Jalankan Algoritma UCS".`,
+      );
+    } finally {
+      setPendingRoadCount((c) => Math.max(0, c - 1));
+      if (addressBuildSeqRef.current === buildSeq) {
+        setRoadLoadState((prev) =>
+          prev.isLoading ? { ...prev, isLoading: false } : prev,
+        );
+      }
+    }
+  };
+
+  const handleRetryLoadRoadGraph = () => {
+    if (!startNodeId || !endNodeId) return;
+    const sNode = nodes.find((n) => n.id === startNodeId);
+    const eNode = nodes.find((n) => n.id === endNodeId);
+    if (!sNode || !eNode) return;
+    buildPureUcsRoadGraphBetweenEndpoints(sNode, eNode, vehicleMode, {
+      shouldFit: false,
+    });
+  };
+
+  const applyEndpointNodeAndRebuild = async (
+    role,
+    locationData,
+    { shouldFit = true } = {},
+  ) => {
+    if (!locationData) return;
+    const targetLat = Number(locationData.lat.toFixed(5));
+    const targetLng = Number(locationData.lng.toFixed(5));
+    const targetName =
+      locationData.name?.trim() ||
+      `${role === "start" ? "Titik Awal" : "Titik Tujuan"} (${targetLat.toFixed(4)}, ${targetLng.toFixed(4)})`;
+
+    const otherId = role === "start" ? endNodeId : startNodeId;
+    const rawOtherNode = otherId
+      ? nodes.find((n) => n.id === otherId) ?? null
+      : null;
+
+    if (
+      rawOtherNode &&
+      Math.abs(rawOtherNode.lat - targetLat) < 1e-5 &&
+      Math.abs(rawOtherNode.lng - targetLng) < 1e-5
+    ) {
+      setStatusNotice(
+        "Alamat Start dan Goal berada di titik yang sama. Pilih lokasi yang berbeda.",
       );
       return;
     }
 
-    setStatusNotice(
-      `${preset.name} dimuat (${preset.nodes.length} titik, ${preset.edges.length} jalur).`,
+    const endpointId = role === "start" ? "addr-start" : "addr-end";
+    const endpointNode = {
+      id: endpointId,
+      name: targetName,
+      fullAddress: locationData.fullAddress ?? targetName,
+      lat: targetLat,
+      lng: targetLng,
+      isAddressEndpoint: true,
+    };
+
+    const normalizedOtherNode = rawOtherNode
+      ? {
+          ...rawOtherNode,
+          id: role === "start" ? "addr-end" : "addr-start",
+          isAddressEndpoint: true,
+        }
+      : null;
+
+    const nextStartNode =
+      role === "start" ? endpointNode : normalizedOtherNode;
+    const nextEndNode = role === "end" ? endpointNode : normalizedOtherNode;
+
+    const prelimNodes = [nextStartNode, nextEndNode].filter(Boolean);
+    setNodes(prelimNodes);
+    setEdges([]);
+    setStartNodeId(nextStartNode?.id ?? null);
+    setEndNodeId(nextEndNode?.id ?? null);
+    setSelectedEdgeId(null);
+    clearUcsResult();
+    if (shouldFit) setFitTrigger((prev) => prev + 1);
+
+    if (!nextStartNode || !nextEndNode) {
+      // Langsung prefetch jaringan jalan & gang di sekitar titik pertama sambil user memilih titik kedua
+      prefetchRoadAreaAround(targetLat, targetLng, {
+        radiusKm: 2.4,
+        vehicleMode,
+      });
+      setStatusNotice(
+        `${role === "start" ? "Alamat Start" : "Alamat Goal"} "${targetName}" dipilih. Pilih alamat ${role === "start" ? "Goal" : "Start"} untuk memuat jaringan jalan UCS.`,
+      );
+      return;
+    }
+
+    await buildPureUcsRoadGraphBetweenEndpoints(
+      nextStartNode,
+      nextEndNode,
+      vehicleMode,
+      { shouldFit },
     );
+  };
+
+  const handlePickEndpointOnMap = async (role, latlng) => {
+    if (!latlng) return;
+    const lat = Number(latlng.lat.toFixed(5));
+    const lng = Number(latlng.lng.toFixed(5));
+    const fallbackName = `${role === "start" ? "Titik Awal" : "Titik Tujuan"} (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
+
+    // Pasang langsung dengan koordinat sambil reverse-geocoding nama jalan
+    await applyEndpointNodeAndRebuild(
+      role,
+      { name: fallbackName, fullAddress: fallbackName, lat, lng },
+      { shouldFit: false },
+    );
+
+    const rev = await reverseGeocodeCoord(lat, lng);
+    if (rev?.name) {
+      const targetId = role === "start" ? "addr-start" : "addr-end";
+      setNodes((curr) =>
+        curr.map((n) =>
+          n.id === targetId &&
+          Math.abs(n.lat - lat) < 1e-4 &&
+          Math.abs(n.lng - lng) < 1e-4
+            ? { ...n, name: rev.name, fullAddress: rev.fullAddress }
+            : n,
+        ),
+      );
+    }
   };
 
   const syncEdgesWithVehicleMode = (
@@ -536,6 +747,18 @@ export default function App() {
     setVehicleMode(nextMode);
     markRouteStale();
 
+    const hasOsmRoadGraph = nodes.some((n) => n.isRoadJunction);
+    if (hasOsmRoadGraph && startNodeId && endNodeId) {
+      const sNode = nodes.find((n) => n.id === startNodeId);
+      const eNode = nodes.find((n) => n.id === endNodeId);
+      if (sNode && eNode) {
+        buildPureUcsRoadGraphBetweenEndpoints(sNode, eNode, nextMode, {
+          shouldFit: false,
+        });
+        return;
+      }
+    }
+
     if (!followRoads || edges.length === 0) {
       setStatusNotice(`Moda kendaraan diubah ke ${modeMeta.label}.`);
       return;
@@ -545,16 +768,18 @@ export default function App() {
   };
 
   const handleResetGraph = () => {
-    setNodes([]);
-    setEdges([]);
+    addressAbortRef.current?.abort();
+    addressBuildSeqRef.current += 1;
+    setRoadLoadState({ isLoading: false, message: "", error: "" });
     setStartNodeId(null);
     setEndNodeId(null);
-    setActivePreset(null);
+    setNodes([]);
+    setEdges([]);
     setSelectedEdgeId(null);
     clearUcsResult();
-    setActiveMode("add-node");
+    setActiveMode("pick-start");
     setStatusNotice(
-      "Graph dikosongkan. Klik peta untuk menambah titik lokasi.",
+      "Titik Start & Goal dikosongkan. Cari alamat atau klik 2 titik di peta untuk membangun graph jalan UCS.",
     );
   };
 
@@ -576,7 +801,6 @@ export default function App() {
     }
 
     setNodes((prev) => [...prev, newNode]);
-    setActivePreset(null);
     clearUcsResult();
     setStatusNotice(
       hadResult
@@ -645,8 +869,6 @@ export default function App() {
       });
     }
 
-    setActivePreset(null);
-
     if (!coordChanged) {
       setStatusNotice(`Titik "${nextName}" diperbarui.`);
       return;
@@ -691,6 +913,23 @@ export default function App() {
     markRouteStale();
 
     const coordLabel = `${nextLat.toFixed(4)}, ${nextLng.toFixed(4)}`;
+
+    // Jika marker Start atau End digeser pada mode jaringan jalan UCS, muat ulang graph persimpangan jalan raya di antara keduanya
+    if (
+      (nodeId === startNodeId || nodeId === endNodeId) &&
+      startNodeId &&
+      endNodeId
+    ) {
+      const sNode = nextNodes.find((n) => n.id === startNodeId);
+      const eNode = nextNodes.find((n) => n.id === endNodeId);
+      if (sNode && eNode) {
+        clearUcsResult();
+        buildPureUcsRoadGraphBetweenEndpoints(sNode, eNode, vehicleMode, {
+          shouldFit: false,
+        });
+        return;
+      }
+    }
 
     if (connectedEdges.length === 0) {
       setStatusNotice(`Lokasi "${nextName}" dipindahkan ke ${coordLabel}.`);
@@ -781,7 +1020,6 @@ export default function App() {
       setEndNodeId(nextEnd?.id ?? null);
     }
     setSelectedEdgeId(null);
-    setActivePreset(null);
     clearUcsResult();
     if (target) {
       setStatusNotice(
@@ -832,7 +1070,6 @@ export default function App() {
 
     setEdges((prev) => [...prev, newEdge]);
     setSelectedEdgeId(newEdge.id);
-    setActivePreset(null);
     markRouteStale();
 
     if (!followRoads) {
@@ -980,7 +1217,6 @@ export default function App() {
     setEdges((prev) =>
       prev.map((e) => (e.id === edgeId ? { ...e, ...updates } : e)),
     );
-    setActivePreset(null);
     markRouteStale();
     setStatusNotice(
       `Bobot jalur diperbarui: ${updates.distanceKm.toFixed(2)} km · ${updates.durationMin.toFixed(1)} mnt.`,
@@ -991,7 +1227,6 @@ export default function App() {
     const hadResult = Boolean(ucsResult?.success);
     setEdges((prev) => prev.filter((e) => e.id !== edgeId));
     setSelectedEdgeId(null);
-    setActivePreset(null);
     clearUcsResult();
     setStatusNotice(
       hadResult
@@ -1001,6 +1236,12 @@ export default function App() {
   };
 
   const handleRunUCS = () => {
+    if (roadLoadState.isLoading) {
+      setStatusNotice(
+        "Sedang memuat data jaringan jalan nyata — harap tunggu hingga loading selesai.",
+      );
+      return;
+    }
     const result = runShortestPathUCS({
       nodes,
       edges,
@@ -1017,12 +1258,7 @@ export default function App() {
       return;
     }
 
-    const scenarioLabel =
-      activePreset === "small"
-        ? "Skenario Kecil (5 Titik)"
-        : activePreset === "large"
-          ? "Skenario Besar (8 Titik)"
-          : `Graph Kustom (${result.metrics.nodeCount} Titik)`;
+    const scenarioLabel = `Pencarian Jalan UCS (2 Titik · ${result.metrics.nodeCount} Simpang)`;
 
     setUcsResult({ ...result, scenarioName: scenarioLabel });
     setIsRouteStale(false);
@@ -1100,20 +1336,28 @@ export default function App() {
     setFrameIndex(Math.max(0, Math.min(playbackFrames.length - 1, nextIdx)));
   };
 
+  const visibleEndpointCount =
+    (startNodeId && nodes.some((n) => n.id === startNodeId) ? 1 : 0) +
+    (endNodeId &&
+    endNodeId !== startNodeId &&
+    nodes.some((n) => n.id === endNodeId)
+      ? 1
+      : 0);
+
   return (
     <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#141111] text-[#F5F0EE]">
       <CommandHeader
-        activePreset={activePreset}
-        onLoadPreset={handleLoadPreset}
         onResetGraph={handleResetGraph}
         vehicleMode={vehicleMode}
         onChangeVehicleMode={handleChangeVehicleMode}
         isSyncingRoads={pendingRoadCount > 0}
+        isLoadingRoadGraph={roadLoadState.isLoading}
         onRunUCS={handleRunUCS}
         isAnimating={isAnimating}
         onPauseAnimation={() => setIsAnimating(false)}
         isRouteStale={isRouteStale}
-        nodeCount={nodes.length}
+        nodeCount={visibleEndpointCount}
+        junctionCount={nodes.length}
         edgeCount={edges.length}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((prev) => !prev)}
@@ -1127,6 +1371,7 @@ export default function App() {
           endNodeId={endNodeId}
           onStartNodeChange={handleStartNodeChange}
           onEndNodeChange={handleEndNodeChange}
+          onPickEndpointOnMap={handlePickEndpointOnMap}
           ucsResult={ucsResult}
           activeFrame={activeFrame}
           frameIndex={frameIndex ?? 0}
@@ -1151,6 +1396,8 @@ export default function App() {
           onToggleDetours={handleToggleDetours}
           fitTrigger={fitTrigger}
           statusNotice={statusNotice}
+          roadLoadState={roadLoadState}
+          onRetryLoadRoadGraph={handleRetryLoadRoadGraph}
           onAddNode={handleAddNode}
           onUpdateNode={handleUpdateNode}
           onDeleteNode={handleDeleteNode}
@@ -1176,6 +1423,17 @@ export default function App() {
             endNodeId={endNodeId}
             onStartNodeChange={handleStartNodeChange}
             onEndNodeChange={handleEndNodeChange}
+            onSelectStartAddress={(loc) =>
+              applyEndpointNodeAndRebuild("start", loc)
+            }
+            onSelectEndAddress={(loc) =>
+              applyEndpointNodeAndRebuild("end", loc)
+            }
+            onActivateMapPick={(role) =>
+              setActiveMode(role === "start" ? "pick-start" : "pick-end")
+            }
+            activeMapMode={activeMode}
+            isSyncingRoads={pendingRoadCount > 0}
             onSwapStartEnd={handleSwapStartEnd}
             isRouteStale={isRouteStale}
             activeTab={activeTab}

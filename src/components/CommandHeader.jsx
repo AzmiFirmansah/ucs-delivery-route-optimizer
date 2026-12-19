@@ -31,17 +31,17 @@ const GROUP_MEMBERS = [
 ];
 
 export default function CommandHeader({
-  activePreset,
-  onLoadPreset,
   onResetGraph,
   vehicleMode = "driving",
   onChangeVehicleMode,
   isSyncingRoads = false,
+  isLoadingRoadGraph = false,
   onRunUCS,
   isAnimating = false,
   onPauseAnimation,
   isRouteStale,
   nodeCount,
+  junctionCount,
   edgeCount,
   inspectorOpen,
   onToggleInspector,
@@ -95,64 +95,14 @@ export default function CommandHeader({
 
         <div
           className="px-2 py-0.5 rounded-[3px] bg-[#7F1D1D] border border-[#B94A4A]/60 font-mono text-[11px] text-[#FAF8F6] tabular-nums shrink-0"
-          title="Jumlah Node dan Edge pada graph aktif"
+          title={`Node ditampilkan: ${nodeCount} (Start & Goal) · Total simpang jalur: ${junctionCount ?? nodeCount} · Edge: ${edgeCount}`}
         >
           {nodeCount}N · {edgeCount}E
         </div>
       </div>
 
-      {/* Preset Scenario Selector & Reset */}
+      {/* Reset & Vehicle Mode */}
       <div className="flex items-center gap-2 shrink-0">
-        <div
-          role="group"
-          aria-label="Pilih skenario graph"
-          className="inline-flex items-center rounded-[4px] bg-[#7F1D1D] p-0.5 border border-[#B94A4A]/50"
-        >
-          <button
-            type="button"
-            onClick={() => onLoadPreset("small")}
-            aria-pressed={activePreset === "small"}
-            className={`h-7 px-3 rounded-[3px] text-xs font-semibold transition-colors duration-150 cursor-pointer inline-flex items-center gap-1.5 ${
-              activePreset === "small"
-                ? "bg-[#141111] text-[#F5F0EE]"
-                : "text-[#F5D0D0] hover:text-[#FAF8F6]"
-            }`}
-          >
-            <span>Skenario Kecil</span>
-            <span
-              className={`font-mono text-[10px] tabular-nums ${
-                activePreset === "small"
-                  ? "text-[#FCA5A5]"
-                  : "text-[#F5D0D0]/80"
-              }`}
-            >
-              5
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onLoadPreset("large")}
-            aria-pressed={activePreset === "large"}
-            className={`h-7 px-3 rounded-[3px] text-xs font-semibold transition-colors duration-150 cursor-pointer inline-flex items-center gap-1.5 ${
-              activePreset === "large"
-                ? "bg-[#141111] text-[#F5F0EE]"
-                : "text-[#F5D0D0] hover:text-[#FAF8F6]"
-            }`}
-          >
-            <span>Skenario Besar</span>
-            <span
-              className={`font-mono text-[10px] tabular-nums ${
-                activePreset === "large"
-                  ? "text-[#FCA5A5]"
-                  : "text-[#F5D0D0]/80"
-              }`}
-            >
-              8
-            </span>
-          </button>
-        </div>
-
         <button
           type="button"
           onClick={onResetGraph}
@@ -215,17 +165,28 @@ export default function CommandHeader({
       <div className="flex items-center gap-2 shrink-0">
         <button
           type="button"
+          disabled={isLoadingRoadGraph}
           onClick={isAnimating ? onPauseAnimation : onRunUCS}
           title={
-            isAnimating
-              ? "Jeda simulasi UCS (Spasi)"
-              : "Jalankan pencarian jalur terdekat UCS"
+            isLoadingRoadGraph
+              ? "Sedang mengunduh data jaringan jalan nyata..."
+              : isAnimating
+                ? "Jeda simulasi UCS (Spasi)"
+                : "Jalankan pencarian jalur terdekat UCS"
           }
-          className={`h-9 px-4 rounded-[4px] bg-[#141111] hover:bg-[#1E1919] active:bg-[#0A0808] text-[#F5F0EE] text-xs font-semibold inline-flex items-center gap-2 transition-colors duration-150 cursor-pointer border ${
+          className={`h-9 px-4 rounded-[4px] bg-[#141111] hover:bg-[#1E1919] active:bg-[#0A0808] disabled:opacity-70 disabled:cursor-wait text-[#F5F0EE] text-xs font-semibold inline-flex items-center gap-2 transition-colors duration-150 cursor-pointer border ${
             isAnimating ? "border-[#DC2626]" : "border-[#F5F0EE]/20"
           }`}
         >
-          {isAnimating ? (
+          {isLoadingRoadGraph ? (
+            <>
+              <Loader2
+                className="w-3.5 h-3.5 text-[#FCA5A5] animate-spin"
+                strokeWidth={2}
+              />
+              <span>Memuat Jalan...</span>
+            </>
+          ) : isAnimating ? (
             <>
               <Pause
                 className="w-3.5 h-3.5 text-[#DC2626]"

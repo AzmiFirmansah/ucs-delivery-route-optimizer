@@ -12,6 +12,7 @@ import {
   useMapEvents,
 } from "react-leaflet";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
@@ -19,10 +20,11 @@ import {
   Eye,
   EyeOff,
   Flag,
-  GitBranch,
   GitFork,
   Layers,
+  Loader2,
   MapPin,
+  MapPinCheck,
   Move,
   Pause,
   Play,
@@ -34,9 +36,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { DEFAULT_MAP_CENTER, DEFAULT_MAP_ZOOM } from "../data/presets";
 import {
   createEdgeId,
+  DEFAULT_MAP_CENTER,
+  DEFAULT_MAP_ZOOM,
   estimateDurationMin,
   estimateRoadDistanceKm,
   formatDistanceKm,
@@ -51,22 +54,22 @@ const OSM_ATTRIBUTION =
 
 const MAP_MODES = [
   {
-    id: "add-node",
-    label: "Tambah Titik",
-    hint: "Klik peta untuk menambah titik lokasi (atau geser titik untuk memindah)",
-    icon: MapPin,
+    id: "pick-start",
+    label: "Titik Start",
+    hint: "Klik peta (atau cari alamat di panel kanan) untuk menetapkan titik Start",
+    icon: Flag,
+  },
+  {
+    id: "pick-end",
+    label: "Titik Goal",
+    hint: "Klik peta (atau cari alamat di panel kanan) untuk menetapkan titik Goal",
+    icon: MapPinCheck,
   },
   {
     id: "move-node",
-    label: "Pindah Titik",
-    hint: "Klik titik lokasi lalu klik posisi baru di peta (atau geser langsung)",
+    label: "Geser Titik",
+    hint: "Klik atau geser marker Start / Goal untuk menyesuaikan posisi di peta",
     icon: Move,
-  },
-  {
-    id: "connect-edge",
-    label: "Hubungkan Jalur",
-    hint: "Klik dua titik berurutan untuk membuat jalur",
-    icon: GitBranch,
   },
 ];
 
@@ -286,6 +289,7 @@ export default function MapCanvas({
   endNodeId = null,
   onStartNodeChange,
   onEndNodeChange,
+  onPickEndpointOnMap,
   ucsResult,
   activeFrame,
   frameIndex = 0,
@@ -310,6 +314,8 @@ export default function MapCanvas({
   onToggleDetours,
   fitTrigger,
   statusNotice,
+  roadLoadState = { isLoading: false, message: "", error: "" },
+  onRetryLoadRoadGraph,
   onAddNode,
   onUpdateNode,
   onDeleteNode,
@@ -334,13 +340,11 @@ export default function MapCanvas({
   const nodeMap = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const edgeMap = useMemo(() => new Map(edges.map((e) => [e.id, e])), [edges]);
 
-  const nodeIndexMap = useMemo(() => {
-    const map = new Map();
-    nodes.forEach((node, idx) => {
-      map.set(node.id, idx + 1);
-    });
-    return map;
-  }, [nodes]);
+  // Hanya tampilkan node Start dan Goal di peta (jaringan jalur/edges tetap utuh)
+  const visibleEndpointNodes = useMemo(
+    () => nodes.filter((n) => n.id === startNodeId || n.id === endNodeId),
+    [nodes, startNodeId, endNodeId],
+  );
 
   const isExploringPlayback = Boolean(
     activeFrame && (isAnimating || frameIndex < totalFrames - 1),
@@ -407,18 +411,27 @@ export default function MapCanvas({
     return stitched;
   }, [isExploringPlayback, activeFrame, nodeMap, edgeMap, edges, followRoads]);
 
+  const isDenseRoadGraph = edges.length > 45;
+
   const waveSegments = useMemo(() => {
-    if (!showExplorationTrace || !ucsResult?.success || !traceFrame?.waveEdges) {
+    if (
+      !showExplorationTrace ||
+      !ucsResult?.success ||
+      !traceFrame?.waveEdges
+    ) {
       return [];
     }
-    const order = { rejected: 0, accepted: 1 };
+    const order = { rejected: 0, open: 1, closed: 2, accepted: 2 };
     return traceFrame.waveEdges
       .map((we) => {
         const edge = edgeMap.get(we.edgeId);
         const fromNode = nodeMap.get(we.fromId);
         const toNode = nodeMap.get(we.toId);
         if (!edge || !fromNode || !toNode) return null;
-        if (followRoads && (!edge.isRoadSnapped || !Array.isArray(edge.geometry))) {
+        if (
+          followRoads &&
+          (!edge.isRoadSnapped || !Array.isArray(edge.geometry))
+        ) {
           return null;
         }
         return {
@@ -448,7 +461,10 @@ export default function MapCanvas({
         const target = nodeMap.get(nb.toNodeId);
         if (!target) return null;
         const edge = edgeMap.get(nb.edgeId);
-        if (followRoads && (!edge?.isRoadSnapped || !Array.isArray(edge?.geometry))) {
+        if (
+          followRoads &&
+          (!edge?.isRoadSnapped || !Array.isArray(edge?.geometry))
+        ) {
           return null;
         }
         return {
@@ -510,7 +526,10 @@ export default function MapCanvas({
   const isRelocatingSelectedNode =
     Boolean(selectedNode) && (isPickingNodeCoord || activeMode === "move-node");
   const useCrosshairCursor =
-    isRelocatingSelectedNode || activeMode === "add-node";
+    isRelocatingSelectedNode ||
+    activeMode === "pick-start" ||
+    activeMode === "pick-end" ||
+    activeMode === "add-node";
 
   useEffect(() => {
     if (!isPickingNodeCoord) return undefined;
@@ -543,6 +562,24 @@ export default function MapCanvas({
       if (isPickingNodeCoord && activeMode !== "move-node") {
         setIsPickingNodeCoord(false);
       }
+      return;
+    }
+
+    if (activeMode === "pick-start") {
+      setPendingNodeCoord(null);
+      setSelectedNodeId(null);
+      setIsPickingNodeCoord(false);
+      onSelectEdge(null);
+      onPickEndpointOnMap?.("start", latlng);
+      return;
+    }
+
+    if (activeMode === "pick-end") {
+      setPendingNodeCoord(null);
+      setSelectedNodeId(null);
+      setIsPickingNodeCoord(false);
+      onSelectEdge(null);
+      onPickEndpointOnMap?.("end", latlng);
       return;
     }
 
@@ -637,7 +674,10 @@ export default function MapCanvas({
             useCrosshair={useCrosshairCursor}
             onMapClick={handleMapClick}
           />
-          <FitBoundsController nodes={nodes} fitTrigger={fitTrigger} />
+          <FitBoundsController
+            nodes={visibleEndpointNodes.length > 0 ? visibleEndpointNodes : nodes}
+            fitTrigger={fitTrigger}
+          />
           <MapResizeController resizeSignal={resizeSignal} />
 
           {/* Pane berurutan agar jalur bertumpuk tetap terbaca jelas */}
@@ -717,7 +757,7 @@ export default function MapCanvas({
               <Fragment
                 key={`${edge.id}-${fromNode.lat.toFixed(4)},${fromNode.lng.toFixed(4)}-${toNode.lat.toFixed(4)},${toNode.lng.toFixed(4)}-${criterionMode}-${edge.distanceKm}-${edge.durationMin}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : isDeadEnd ? "dead" : isSecondary ? "sec" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
               >
-                {!isOptimal && (
+                {!isOptimal && !isDenseRoadGraph && (
                   <Polyline
                     positions={positions}
                     interactive={false}
@@ -759,29 +799,35 @@ export default function MapCanvas({
                         : "#EF4444"
                       : isSelected
                         ? "#F5F0EE"
-                        : edge.isDetour && !isOptimal
-                          ? "#B45309"
-                          : isMutedBackgroundEdge
-                            ? "#574D4B"
-                            : "#6096C8",
+                        : isDenseRoadGraph
+                          ? "#475569"
+                          : edge.isDetour && !isOptimal
+                            ? "#B45309"
+                            : isMutedBackgroundEdge
+                              ? "#574D4B"
+                              : "#6096C8",
                     weight: isMissingRoad
                       ? 2.25
                       : isSelected
                         ? 4.25
-                        : isDeadEnd
-                          ? 3.25
-                          : isSecondary
-                            ? 2.75
-                            : edge.isDetour && !isOptimal
-                              ? 2.25
-                              : isMutedBackgroundEdge
-                                ? 1.75
-                                : hasActiveRouteOverlay
-                                  ? 2.5
-                                  : 3.25,
+                        : isDenseRoadGraph
+                          ? hasActiveRouteOverlay
+                            ? 1.5
+                            : 2.0
+                          : isDeadEnd
+                            ? 3.25
+                            : isSecondary
+                              ? 2.75
+                              : edge.isDetour && !isOptimal
+                                ? 2.25
+                                : isMutedBackgroundEdge
+                                  ? 1.75
+                                  : hasActiveRouteOverlay
+                                    ? 2.5
+                                    : 3.25,
                     dashArray: isMissingRoad
                       ? "2 6"
-                      : isSelected || isOptimal
+                      : isSelected || isOptimal || isDenseRoadGraph
                         ? undefined
                         : "7 5",
                     opacity: isMissingRoad
@@ -790,17 +836,21 @@ export default function MapCanvas({
                         ? 1
                         : isOptimal
                           ? 0.18
-                          : isDeadEnd
-                            ? 0.92
-                            : isSecondary
-                              ? 0.68
-                              : edge.isDetour
-                                ? 0.42
-                                : isMutedBackgroundEdge
-                                  ? 0.28
-                                  : hasActiveRouteOverlay
-                                    ? 0.55
-                                    : 0.92,
+                          : isDenseRoadGraph
+                            ? hasActiveRouteOverlay
+                              ? 0.25
+                              : 0.48
+                            : isDeadEnd
+                              ? 0.92
+                              : isSecondary
+                                ? 0.68
+                                : edge.isDetour
+                                  ? 0.42
+                                  : isMutedBackgroundEdge
+                                    ? 0.28
+                                    : hasActiveRouteOverlay
+                                      ? 0.55
+                                      : 0.92,
                     lineCap: "round",
                     lineJoin: "round",
                   }}
@@ -815,6 +865,7 @@ export default function MapCanvas({
                   }}
                 >
                   {showEdgeLabels &&
+                    (!isDenseRoadGraph || isSelected) &&
                     (!optimalRoute || isOptimal || isSelected || isDeadEnd) && (
                       <Tooltip
                         permanent
@@ -829,7 +880,7 @@ export default function MapCanvas({
             );
           })}
 
-          {/* Persistent UCS Exploration Trace Layers (Semua Jejak Eksplorasi) */}
+          {/* Persistent UCS Exploration Trace Layers (Open List vs Closed List) */}
           {showExplorationTrace &&
             waveSegments.map((seg) => {
               if (seg.status === "rejected") {
@@ -841,9 +892,27 @@ export default function MapCanvas({
                     interactive={false}
                     pathOptions={{
                       color: seg.isDetour ? "#EF4444" : "#94A3B8",
-                      weight: 2.75,
+                      weight: isDenseRoadGraph ? 2 : 2.75,
                       dashArray: "6 5",
-                      opacity: 0.48,
+                      opacity: isDenseRoadGraph ? 0.35 : 0.48,
+                      lineCap: "round",
+                      lineJoin: "round",
+                    }}
+                  />
+                );
+              }
+              if (seg.status === "open") {
+                return (
+                  <Polyline
+                    key={seg.key}
+                    pane="ucs-accepted-pane"
+                    positions={seg.positions}
+                    interactive={false}
+                    pathOptions={{
+                      color: "#38BDF8",
+                      weight: isDenseRoadGraph ? 2.5 : 3,
+                      dashArray: "5 4",
+                      opacity: 0.88,
                       lineCap: "round",
                       lineJoin: "round",
                     }}
@@ -858,8 +927,8 @@ export default function MapCanvas({
                   interactive={false}
                   pathOptions={{
                     color: "#06B6D4",
-                    weight: 3,
-                    opacity: 0.84,
+                    weight: isDenseRoadGraph ? 2.75 : 3.25,
+                    opacity: 0.9,
                     lineCap: "round",
                     lineJoin: "round",
                   }}
@@ -923,7 +992,10 @@ export default function MapCanvas({
               const toNode = nodeMap.get(seg.to);
               if (!fromNode || !toNode) return null;
               const edge = edgeMap.get(seg.edgeId);
-              if (followRoads && (!edge?.isRoadSnapped || !Array.isArray(edge?.geometry))) {
+              if (
+                followRoads &&
+                (!edge?.isRoadSnapped || !Array.isArray(edge?.geometry))
+              ) {
                 return null;
               }
               const positions = getEdgePolyline(
@@ -982,13 +1054,14 @@ export default function MapCanvas({
             />
           )}
 
-          {/* Graph Nodes */}
-          {nodes.map((node) => {
+          {/* Graph Nodes: Hanya merender marker Start (S) dan Goal/End (E) */}
+          {visibleEndpointNodes.map((node) => {
             const isStartNode = node.id === startNodeId;
             const isEndNode = node.id === endNodeId;
             const isOnOptimalPath = optimalNodeIdSet.has(node.id);
             const stepOrder = pathStepMap.get(node.id);
-            const badgeText = String(nodeIndexMap.get(node.id) ?? "");
+            const badgeText =
+              isStartNode && isEndNode ? "S" : isStartNode ? "S" : "E";
             const isConnectSource = activeConnectSourceId === node.id;
             const isSelected = selectedNodeId === node.id;
             const isRelocatingTarget =
@@ -1193,6 +1266,53 @@ export default function MapCanvas({
           </button>
         </div>
 
+        {/* Road Network Loading / Retry Banner */}
+        {(roadLoadState?.isLoading || roadLoadState?.error) && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="absolute inset-x-0 top-16 z-[1050] flex justify-center px-4 pointer-events-none"
+          >
+            {roadLoadState.isLoading ? (
+              <div className="pointer-events-auto px-4 py-2.5 rounded-[4px] bg-[#141111]/95 border border-[#7F1D1D] shadow-xl flex items-center gap-3 max-w-md">
+                <Loader2
+                  className="w-4 h-4 text-[#FCA5A5] animate-spin shrink-0"
+                  strokeWidth={2.25}
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-[#F5F0EE]">
+                    Sedang Memuat Jaringan Jalan Raya Nyata...
+                  </div>
+                  <div className="text-[11px] text-[#B3A6A2] truncate mt-0.5">
+                    {roadLoadState.message ||
+                      "Mengambil data persimpangan jalan OpenStreetMap untuk pencarian UCS"}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="pointer-events-auto px-4 py-2.5 rounded-[4px] bg-[#2D1415]/96 border border-[#DC2626] shadow-xl flex items-center gap-3 max-w-lg">
+                <AlertTriangle
+                  className="w-4 h-4 text-[#FCA5A5] shrink-0"
+                  strokeWidth={2}
+                />
+                <div className="text-xs text-[#FECACA] leading-snug flex-1 min-w-0">
+                  {roadLoadState.error}
+                </div>
+                {onRetryLoadRoadGraph && (
+                  <button
+                    type="button"
+                    onClick={onRetryLoadRoadGraph}
+                    className="h-7 px-2.5 rounded-[3px] bg-[#991B1B] hover:bg-[#DC2626] text-[#FAF8F6] text-[11px] font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                  >
+                    <RotateCcw className="w-3 h-3" strokeWidth={2} />
+                    Muat Ulang Jalan
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Compact Map Color Legend (Bottom-Left) */}
         {ucsResult?.success && (
           <div
@@ -1204,16 +1324,20 @@ export default function MapCanvas({
               Optimal UCS
             </span>
             <span className="inline-flex items-center gap-1.5">
+              <span className="w-3.5 h-0.5 bg-[#06B6D4]" />
+              Closed List (Diekspansi)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <span className="w-3.5 h-0.5 border-t-2 border-dashed border-[#38BDF8]" />
+              Open List (Antrean)
+            </span>
+            <span className="inline-flex items-center gap-1.5">
               <span className="w-3.5 h-0.5 border-t-2 border-dashed border-[#FACC15]" />
               Step Aktif
             </span>
             <span className="inline-flex items-center gap-1.5">
-              <span className="w-3.5 h-0.5 bg-[#06B6D4]" />
-              Kandidat Terbaik
-            </span>
-            <span className="inline-flex items-center gap-1.5">
               <span className="w-3.5 h-0.5 border-t-2 border-dashed border-[#EF4444]/70" />
-              Ditolak / Memutar
+              Ditolak / Suboptimal
             </span>
           </div>
         )}
@@ -1221,7 +1345,8 @@ export default function MapCanvas({
         {/* Expandable Step Detail Popover (anchored above bottom departure board) */}
         {ucsResult?.success && activeFrame && showStepDetails && (
           <div
-            aria-label="Detail Langkah Priority Queue"
+            ari
+            a-label="Detail Langkah Priority Queue"
             className="absolute bottom-3 left-3.5 z-[1000] w-[380px] bg-[#141111] border border-[#332B2B] rounded-[4px] shadow-xl overflow-hidden"
           >
             <div className="px-3 py-2 bg-[#1E1919] border-b border-[#332B2B] flex items-center justify-between gap-2">
@@ -1447,7 +1572,25 @@ export default function MapCanvas({
             isEndNode={selectedNode.id === endNodeId}
             isRelocating={isRelocatingSelectedNode}
             onToggleRelocate={() => {
-              if (activeMode === "move-node") {
+              if (activeMode === "pick-start") {
+      setPendingNodeCoord(null);
+      setSelectedNodeId(null);
+      setIsPickingNodeCoord(false);
+      onSelectEdge(null);
+      onPickEndpointOnMap?.("start", latlng);
+      return;
+    }
+
+    if (activeMode === "pick-end") {
+      setPendingNodeCoord(null);
+      setSelectedNodeId(null);
+      setIsPickingNodeCoord(false);
+      onSelectEdge(null);
+      onPickEndpointOnMap?.("end", latlng);
+      return;
+    }
+
+    if (activeMode === "move-node") {
                 handleSelectModeInternal("add-node");
               } else {
                 setIsPickingNodeCoord((prev) => !prev);

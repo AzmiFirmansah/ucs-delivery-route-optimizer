@@ -1,6 +1,8 @@
 const EARTH_RADIUS_KM = 6371;
 export const DEFAULT_AVG_SPEED_KMH = 35;
 export const DEFAULT_ROAD_TORTUOSITY_FACTOR = 1.3;
+export const DEFAULT_MAP_CENTER = [-6.1194, 106.166]; // Kota Serang, Banten
+export const DEFAULT_MAP_ZOOM = 13;
 
 /**
  * Menghitung jarak garis lurus (km) antara dua koordinat menggunakan rumus Haversine.

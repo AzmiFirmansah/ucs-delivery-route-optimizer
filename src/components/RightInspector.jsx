@@ -6,14 +6,20 @@ import {
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  Crosshair,
   Flag,
   ListTree,
+  Loader2,
+  MapPin,
   MapPinCheck,
+  Search,
   SlidersHorizontal,
   TableProperties,
   Trash2,
+  X,
 } from "lucide-react";
 import { formatDistanceKm, formatDurationMin } from "../utils/geo";
+import { searchAddressLocations } from "../utils/geocoding";
 
 const WEIGHT_CONTROLS = [
   { key: "w1", symbol: "w1", label: "Jarak", unit: "km" },
@@ -56,6 +62,11 @@ export default function RightInspector({
   endNodeId = null,
   onStartNodeChange,
   onEndNodeChange,
+  onSelectStartAddress,
+  onSelectEndAddress,
+  onActivateMapPick,
+  activeMapMode = "pick-start",
+  isSyncingRoads = false,
   onSwapStartEnd,
   isRouteStale,
   activeTab,
@@ -276,100 +287,66 @@ export default function RightInspector({
           </code>
         </div>
 
-        {/* Start & Goal State Selector */}
+        {/* Start & Goal Address Search */}
         <fieldset className="mt-3">
-          <div className="flex items-center justify-between mb-1.5">
+          <div className="flex items-center justify-between mb-2">
             <legend className="text-[11px] font-semibold text-[#F5F0EE]">
-              Start State &amp; Goal State
+              Cari Alamat Start &amp; Goal
             </legend>
-            {onSwapStartEnd && nodes.length >= 2 && (
-              <button
-                type="button"
-                onClick={onSwapStartEnd}
-                title="Tukar titik Start dan Goal"
-                className="text-[10px] font-medium text-[#B3A6A2] hover:text-[#F5F0EE] inline-flex items-center gap-1 cursor-pointer"
-              >
-                <ArrowLeftRight className="w-3 h-3" strokeWidth={1.75} />
-                Tukar
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {isSyncingRoads && (
+                <span className="text-[10px] text-[#FCA5A5] inline-flex items-center gap-1">
+                  <Loader2 className="w-3 h-3 animate-spin" strokeWidth={2} />
+                  Jalur...
+                </span>
+              )}
+              {onSwapStartEnd && (startNodeId || endNodeId) && (
+                <button
+                  type="button"
+                  onClick={onSwapStartEnd}
+                  title="Tukar alamat Start dan Goal"
+                  className="text-[10px] font-medium text-[#B3A6A2] hover:text-[#F5F0EE] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <ArrowLeftRight className="w-3 h-3" strokeWidth={1.75} />
+                  Tukar
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            <div>
-              <label
-                htmlFor="select-start-node"
-                className="flex items-center gap-1 text-[10px] font-medium text-[#B3A6A2] mb-1"
-              >
-                <Flag
-                  className="w-3 h-3 text-[#F87171] shrink-0"
-                  strokeWidth={1.75}
-                />
-                Start State (S)
-              </label>
-              <select
-                id="select-start-node"
-                value={startNodeId ?? ""}
-                disabled={nodes.length === 0}
-                onChange={(e) => onStartNodeChange?.(e.target.value || null)}
-                className="w-full h-8 px-2 rounded-[3px] bg-[#1E1919] border border-[#332B2B] text-[11px] font-medium text-[#F5F0EE] focus:outline-none focus:border-[#EF4444] disabled:opacity-40 cursor-pointer"
-              >
-                {nodes.length === 0 ? (
-                  <option value="">Belum ada titik</option>
-                ) : (
-                  nodes.map((node) => (
-                    <option
-                      key={node.id}
-                      value={node.id}
-                      disabled={node.id === endNodeId}
-                    >
-                      {node.name}
-                      {node.id === endNodeId ? " (Goal)" : ""}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+          <div className="space-y-2.5">
+            <AddressSearchField
+              id="input-start-address"
+              label="Alamat Start (S)"
+              icon={Flag}
+              placeholder="Ketik alamat atau tempat awal..."
+              activeNode={startNode}
+              otherNodeId={endNodeId}
+              knownNodes={nodes}
+              isPickingOnMap={activeMapMode === "pick-start"}
+              onPickOnMap={() => onActivateMapPick?.("start")}
+              onSelectExistingNode={(nodeId) => onStartNodeChange?.(nodeId)}
+              onSelectAddress={(loc) => onSelectStartAddress?.(loc)}
+            />
 
-            <div>
-              <label
-                htmlFor="select-end-node"
-                className="flex items-center gap-1 text-[10px] font-medium text-[#B3A6A2] mb-1"
-              >
-                <MapPinCheck
-                  className="w-3 h-3 text-[#F87171] shrink-0"
-                  strokeWidth={1.75}
-                />
-                Goal State (E)
-              </label>
-              <select
-                id="select-end-node"
-                value={endNodeId ?? ""}
-                disabled={nodes.length === 0}
-                onChange={(e) => onEndNodeChange?.(e.target.value || null)}
-                className="w-full h-8 px-2 rounded-[3px] bg-[#1E1919] border border-[#332B2B] text-[11px] font-medium text-[#F5F0EE] focus:outline-none focus:border-[#EF4444] disabled:opacity-40 cursor-pointer"
-              >
-                {nodes.length === 0 ? (
-                  <option value="">Belum ada titik</option>
-                ) : (
-                  nodes.map((node) => (
-                    <option
-                      key={node.id}
-                      value={node.id}
-                      disabled={node.id === startNodeId}
-                    >
-                      {node.name}
-                      {node.id === startNodeId ? " (Start)" : ""}
-                    </option>
-                  ))
-                )}
-              </select>
-            </div>
+            <AddressSearchField
+              id="input-end-address"
+              label="Alamat Goal / Tujuan (E)"
+              icon={MapPinCheck}
+              placeholder="Ketik alamat atau tempat tujuan..."
+              activeNode={endNode}
+              otherNodeId={startNodeId}
+              knownNodes={nodes}
+              isPickingOnMap={activeMapMode === "pick-end"}
+              onPickOnMap={() => onActivateMapPick?.("end")}
+              onSelectExistingNode={(nodeId) => onEndNodeChange?.(nodeId)}
+              onSelectAddress={(loc) => onSelectEndAddress?.(loc)}
+            />
           </div>
 
           {startNodeId && endNodeId && startNodeId === endNodeId && (
             <p className="mt-1.5 text-[10px] text-[#FCA5A5]">
-              Pilih titik Start dan Goal yang berbeda agar jalur terdekat dapat dicari.
+              Pilih alamat Start dan Goal yang berbeda agar jalur terdekat dapat dicari.
             </p>
           )}
 
@@ -510,6 +487,323 @@ export default function RightInspector({
   );
 }
 
+function AddressSearchField({
+  id,
+  label,
+  icon: IconComp,
+  placeholder,
+  activeNode,
+  otherNodeId,
+  knownNodes = [],
+  isPickingOnMap = false,
+  onPickOnMap,
+  onSelectExistingNode,
+  onSelectAddress,
+}) {
+  const [draftQuery, setDraftQuery] = useState(null);
+  const [isOpen, setIsOpen] = useState(false);
+  const [isSearching, setIsSearching] = useState(false);
+  const [results, setResults] = useState([]);
+  const [searchError, setSearchError] = useState("");
+  const containerRef = useRef(null);
+
+  const activeSyncKey = `${activeNode?.id ?? ""}|${activeNode?.name ?? ""}|${activeNode?.lat ?? ""}|${activeNode?.lng ?? ""}`;
+  const query =
+    draftQuery?.syncKey === activeSyncKey
+      ? draftQuery.text
+      : (activeNode?.name ?? "");
+
+  const setQuery = (nextText) => {
+    setDraftQuery({ syncKey: activeSyncKey, text: nextText });
+  };
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const handleClickOutside = (event) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target)
+      ) {
+        setIsOpen(false);
+        if (activeNode && !query.trim()) {
+          setDraftQuery(null);
+        }
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, [isOpen, activeNode, query]);
+
+  const trimmedQuery = query.trim();
+  const shouldQueryRemote =
+    isOpen &&
+    trimmedQuery.length >= 2 &&
+    (!activeNode || trimmedQuery !== activeNode.name);
+
+  // Filter lokasi jaringan jalan preset yang cocok agar bisa dipilih cepat tanpa delay
+  const matchingKnownNodes = useMemo(() => {
+    const available = knownNodes.filter(
+      (n) =>
+        n.id !== otherNodeId &&
+        !n.isAutoCorridorJunction &&
+        !n.isAddressEndpoint,
+    );
+    if (!trimmedQuery || trimmedQuery === activeNode?.name) {
+      return available.slice(0, 5);
+    }
+    const lower = trimmedQuery.toLowerCase();
+    return available
+      .filter((n) => n.name.toLowerCase().includes(lower))
+      .slice(0, 4);
+  }, [knownNodes, otherNodeId, trimmedQuery, activeNode?.name]);
+
+  useEffect(() => {
+    if (!shouldQueryRemote) return undefined;
+
+    const controller = new AbortController();
+
+    const timer = window.setTimeout(() => {
+      setIsSearching(true);
+      setSearchError("");
+      searchAddressLocations(trimmedQuery, {
+        limit: 5,
+        signal: controller.signal,
+      })
+        .then((items) => {
+          if (controller.signal.aborted) return;
+          setResults(items);
+          if (items.length === 0) {
+            setSearchError("Alamat tidak ditemukan. Coba kata kunci lebih spesifik.");
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setSearchError("Gagal mencari alamat. Periksa koneksi internet.");
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) {
+            setIsSearching(false);
+          }
+        });
+    }, 340);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [trimmedQuery, shouldQueryRemote]);
+
+  const handleTriggerImmediateSearch = async () => {
+    if (trimmedQuery.length < 2) return;
+    setIsOpen(true);
+    setIsSearching(true);
+    setSearchError("");
+    try {
+      const items = await searchAddressLocations(trimmedQuery, { limit: 5 });
+      setResults(items);
+      if (items.length === 1) {
+        setQuery(items[0].name);
+        setIsOpen(false);
+        onSelectAddress?.(items[0]);
+      } else if (items.length === 0) {
+        setSearchError("Alamat tidak ditemukan. Coba kata kunci lain.");
+      }
+    } finally {
+      setIsSearching(false);
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="relative select-text">
+      <div className="flex items-center justify-between mb-1">
+        <label
+          htmlFor={id}
+          className="flex items-center gap-1 text-[10px] font-semibold text-[#B3A6A2]"
+        >
+          {IconComp && (
+            <IconComp
+              className="w-3 h-3 text-[#F87171] shrink-0"
+              strokeWidth={1.75}
+            />
+          )}
+          <span>{label}</span>
+        </label>
+
+        {activeNode && (
+          <span className="font-mono text-[10px] text-[#8C7E7A] tabular-nums">
+            {activeNode.lat.toFixed(4)}, {activeNode.lng.toFixed(4)}
+          </span>
+        )}
+      </div>
+
+      <div className="flex items-center gap-1.5">
+        <div className="relative flex-1 min-w-0">
+          <Search
+            className="w-3.5 h-3.5 text-[#8C7E7A] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+            strokeWidth={1.75}
+          />
+          <input
+            id={id}
+            type="text"
+            value={query}
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={placeholder}
+            onFocus={() => setIsOpen(true)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setQuery(val);
+              if (val.trim().length < 2) {
+                setResults([]);
+                setSearchError("");
+                setIsSearching(false);
+              }
+              setIsOpen(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (results.length > 0) {
+                  const first = results[0];
+                  setQuery(first.name);
+                  setIsOpen(false);
+                  onSelectAddress?.(first);
+                } else {
+                  handleTriggerImmediateSearch();
+                }
+              } else if (e.key === "Escape") {
+                setIsOpen(false);
+              }
+            }}
+            className="w-full h-8 pl-8 pr-7 rounded-[3px] bg-[#1E1919] border border-[#332B2B] text-xs font-medium text-[#F5F0EE] placeholder:text-[#8C7E7A] focus:outline-none focus:border-[#EF4444]"
+          />
+          {isSearching ? (
+            <Loader2
+              className="w-3.5 h-3.5 text-[#FCA5A5] animate-spin absolute right-2 top-1/2 -translate-y-1/2"
+              strokeWidth={2}
+            />
+          ) : (
+            query && (
+              <button
+                type="button"
+                onClick={() => {
+                  setQuery("");
+                  setResults([]);
+                  setSearchError("");
+                  setIsOpen(true);
+                }}
+                aria-label={`Bersihkan input ${label}`}
+                className="p-0.5 rounded text-[#8C7E7A] hover:text-[#F5F0EE] absolute right-1.5 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                <X className="w-3 h-3" strokeWidth={1.75} />
+              </button>
+            )
+          )}
+        </div>
+
+        {onPickOnMap && (
+          <button
+            type="button"
+            onClick={onPickOnMap}
+            aria-pressed={isPickingOnMap}
+            title="Klik di peta untuk menentukan alamat ini"
+            className={`h-8 px-2 rounded-[3px] border text-[10px] font-semibold inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+              isPickingOnMap
+                ? "bg-[#991B1B] border-[#DC2626] text-[#FAF8F6]"
+                : "bg-[#1E1919] border-[#332B2B] text-[#B3A6A2] hover:text-[#F5F0EE]"
+            }`}
+          >
+            <Crosshair className="w-3.5 h-3.5" strokeWidth={1.75} />
+            <span>Peta</span>
+          </button>
+        )}
+      </div>
+
+      {isOpen &&
+        (results.length > 0 ||
+          matchingKnownNodes.length > 0 ||
+          isSearching ||
+          Boolean(searchError)) && (
+          <div className="absolute left-0 right-0 top-full mt-1 z-50 rounded-[4px] bg-[#141111] border border-[#332B2B] shadow-xl max-h-56 overflow-y-auto divide-y divide-[#332B2B]">
+            {results.length > 0 && (
+              <div>
+                <div className="px-2.5 py-1 bg-[#1E1919] text-[10px] font-semibold text-[#FCA5A5]">
+                  Hasil Pencarian Alamat
+                </div>
+                {results.map((loc) => (
+                  <button
+                    key={loc.id}
+                    type="button"
+                    onClick={() => {
+                      setQuery(loc.name);
+                      setIsOpen(false);
+                      onSelectAddress?.(loc);
+                    }}
+                    className="w-full px-2.5 py-2 text-left hover:bg-[#1E1919] transition-colors flex items-start gap-2 cursor-pointer"
+                  >
+                    <MapPin
+                      className="w-3.5 h-3.5 text-[#F87171] shrink-0 mt-0.5"
+                      strokeWidth={1.75}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-xs font-semibold text-[#F5F0EE] truncate">
+                        {loc.name}
+                      </div>
+                      <div className="text-[10px] text-[#B3A6A2] truncate">
+                        {loc.fullAddress}
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {isSearching && results.length === 0 && (
+              <div className="px-2.5 py-2 text-[11px] text-[#B3A6A2] flex items-center gap-2">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#FCA5A5]" />
+                <span>Mencari alamat &quot;{trimmedQuery}&quot;...</span>
+              </div>
+            )}
+
+            {!isSearching && searchError && results.length === 0 && (
+              <div className="px-2.5 py-2 text-[11px] text-[#FCA5A5]">
+                {searchError}
+              </div>
+            )}
+
+            {matchingKnownNodes.length > 0 && (
+              <div>
+                <div className="px-2.5 py-1 bg-[#1E1919] text-[10px] font-semibold text-[#B3A6A2]">
+                  Titik Jaringan Jalan Aktif
+                </div>
+                {matchingKnownNodes.map((node) => (
+                  <button
+                    key={node.id}
+                    type="button"
+                    onClick={() => {
+                      setQuery(node.name);
+                      setIsOpen(false);
+                      onSelectExistingNode?.(node.id);
+                    }}
+                    className="w-full px-2.5 py-1.5 text-left hover:bg-[#1E1919] transition-colors flex items-center justify-between gap-2 cursor-pointer"
+                  >
+                    <span className="text-xs font-medium text-[#F5F0EE] truncate">
+                      {node.name}
+                    </span>
+                    <span className="font-mono text-[10px] text-[#8C7E7A] tabular-nums shrink-0">
+                      {node.lat.toFixed(3)}, {node.lng.toFixed(3)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+    </div>
+  );
+}
+
 /* ============================================================================
  * TAB 1: HASIL & METRIK
  * ========================================================================== */
@@ -614,9 +908,9 @@ function SummaryTab({
       {/* Shortest Path Sequence Strip */}
       <div>
         <div className="text-[11px] font-semibold text-[#B3A6A2] mb-1.5">
-          Jalur Terdekat Terpilih
+          Jalur Terdekat Terpilih (Start → Goal via {Math.max(0, route.pathNodes.length - 2)} Persimpangan)
         </div>
-        <div className="p-2.5 rounded-[4px] bg-[#1E1919] border border-[#332B2B] flex items-center flex-wrap gap-1.5">
+        <div className="p-2.5 rounded-[4px] bg-[#1E1919] border border-[#332B2B] max-h-28 overflow-y-auto flex items-center flex-wrap gap-1.5">
           {route.pathNodes.map((node, index) => {
             const isFirst = index === 0;
             const isLast = index === route.pathNodes.length - 1;
@@ -1039,7 +1333,7 @@ function TraceTab({ ucsResult }) {
                               : "bg-[#282222] text-[#B3A6A2]"
                         }`}
                       >
-                        {isGoal ? "Goal" : isStart ? "Start" : "Pop"}
+                        {isGoal ? "Goal" : isStart ? "Start" : "Closed"}
                       </span>
                     </td>
                   </tr>

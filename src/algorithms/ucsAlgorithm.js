@@ -114,6 +114,7 @@ function buildStepByStepFrames({
     viaEdgeId: null,
   });
 
+  const isLargeGraph = nodeMap.size > 60;
   const frames = [];
   const touchedEdgesMap = new Map();
   const settledEdgeIds = new Set();
@@ -130,7 +131,7 @@ function buildStepByStepFrames({
       if (prevEntry) {
         touchedEdgesMap.set(current.viaEdgeId, {
           ...prevEntry,
-          status: "accepted",
+          status: "closed",
         });
       }
     }
@@ -139,26 +140,86 @@ function buildStepByStepFrames({
     const isGoal = current.nodeId === endNode.id;
     const evaluatedNeighbors = [];
 
-    // Eksplorasi penuh: tetap evaluasi tetangga walau Goal sudah di-pop agar
-    // seluruh simpul dan jalur memutar pada graph ikut dievaluasi.
-    const neighbors = adjacency.get(current.nodeId) ?? [];
-    for (const { to, edge } of neighbors) {
-      const targetNode = nodeMap.get(to);
-      const stepCost = computeEdgeCost(edge, weights);
-      const nextCost = current.cost + stepCost;
-      const knownBest = bestCostByNode.get(to);
+    // Saat Goal di-pop dari Min-Heap (Goal Test saat Pop sesuai definisi standar UCS),
+    // pada graph jalan raya besar (> 60 simpang) hentikan ekspansi tepat di Goal;
+    // pada graph skenario kecil tetap lanjutkan agar jalur memutar ikut tervisualisasi.
+    if (!(isGoal && isLargeGraph)) {
+      const neighbors = adjacency.get(current.nodeId) ?? [];
+      for (const { to, edge } of neighbors) {
+        const targetNode = nodeMap.get(to);
+        const stepCost = computeEdgeCost(edge, weights);
+        const nextCost = current.cost + stepCost;
+        const knownBest = bestCostByNode.get(to);
 
-      if (closedSet.has(to)) {
-        if (!settledEdgeIds.has(edge.id) && !touchedEdgesMap.has(edge.id)) {
-          touchedEdgesMap.set(edge.id, {
+        if (closedSet.has(to)) {
+          if (!settledEdgeIds.has(edge.id) && !touchedEdgesMap.has(edge.id)) {
+            touchedEdgesMap.set(edge.id, {
+              edgeId: edge.id,
+              fromId: current.nodeId,
+              toId: to,
+              status: "rejected",
+              cost: Number(nextCost.toFixed(3)),
+              isDetour: Boolean(edge.isDetour),
+            });
+          }
+          evaluatedNeighbors.push({
             edgeId: edge.id,
-            fromId: current.nodeId,
-            toId: to,
-            status: "rejected",
-            cost: Number(nextCost.toFixed(3)),
-            isDetour: Boolean(edge.isDetour),
+            fromNodeId: current.nodeId,
+            toNodeId: to,
+            toNodeName: targetNode?.name ?? to,
+            stepCost: Number(stepCost.toFixed(3)),
+            gOld: knownBest !== undefined ? Number(knownBest.toFixed(3)) : null,
+            gNew: Number(nextCost.toFixed(3)),
+            nextCost: Number(nextCost.toFixed(3)),
+            action: "skip-closed",
+            statusText: "Closed List (sudah diekspansi)",
           });
+          continue;
         }
+
+        if (knownBest !== undefined && nextCost >= knownBest) {
+          if (!settledEdgeIds.has(edge.id) && !touchedEdgesMap.has(edge.id)) {
+            touchedEdgesMap.set(edge.id, {
+              edgeId: edge.id,
+              fromId: current.nodeId,
+              toId: to,
+              status: "rejected",
+              cost: Number(nextCost.toFixed(3)),
+              isDetour: Boolean(edge.isDetour),
+            });
+          }
+          evaluatedNeighbors.push({
+            edgeId: edge.id,
+            fromNodeId: current.nodeId,
+            toNodeId: to,
+            toNodeName: targetNode?.name ?? to,
+            stepCost: Number(stepCost.toFixed(3)),
+            gOld: Number(knownBest.toFixed(3)),
+            gNew: Number(nextCost.toFixed(3)),
+            nextCost: Number(nextCost.toFixed(3)),
+            action: "skip-worse",
+            statusText: "ditolak (biaya lebih besar)",
+          });
+          continue;
+        }
+
+        touchedEdgesMap.set(edge.id, {
+          edgeId: edge.id,
+          fromId: current.nodeId,
+          toId: to,
+          status: "open",
+          cost: Number(nextCost.toFixed(3)),
+          isDetour: Boolean(edge.isDetour),
+        });
+
+        bestCostByNode.set(to, nextCost);
+        openQueue.push({
+          nodeId: to,
+          cost: nextCost,
+          parent: current,
+          viaEdgeId: edge.id,
+        });
+
         evaluatedNeighbors.push({
           edgeId: edge.id,
           fromNodeId: current.nodeId,
@@ -168,67 +229,10 @@ function buildStepByStepFrames({
           gOld: knownBest !== undefined ? Number(knownBest.toFixed(3)) : null,
           gNew: Number(nextCost.toFixed(3)),
           nextCost: Number(nextCost.toFixed(3)),
-          action: "skip-closed",
-          statusText: "ditolak (lebih jauh/suboptimal)",
+          action: "push",
+          statusText: "masuk Open List (Min-Heap)",
         });
-        continue;
       }
-
-      if (knownBest !== undefined && nextCost >= knownBest) {
-        if (!settledEdgeIds.has(edge.id) && !touchedEdgesMap.has(edge.id)) {
-          touchedEdgesMap.set(edge.id, {
-            edgeId: edge.id,
-            fromId: current.nodeId,
-            toId: to,
-            status: "rejected",
-            cost: Number(nextCost.toFixed(3)),
-            isDetour: Boolean(edge.isDetour),
-          });
-        }
-        evaluatedNeighbors.push({
-          edgeId: edge.id,
-          fromNodeId: current.nodeId,
-          toNodeId: to,
-          toNodeName: targetNode?.name ?? to,
-          stepCost: Number(stepCost.toFixed(3)),
-          gOld: Number(knownBest.toFixed(3)),
-          gNew: Number(nextCost.toFixed(3)),
-          nextCost: Number(nextCost.toFixed(3)),
-          action: "skip-worse",
-          statusText: "ditolak (lebih jauh/suboptimal)",
-        });
-        continue;
-      }
-
-      touchedEdgesMap.set(edge.id, {
-        edgeId: edge.id,
-        fromId: current.nodeId,
-        toId: to,
-        status: "accepted",
-        cost: Number(nextCost.toFixed(3)),
-        isDetour: Boolean(edge.isDetour),
-      });
-
-      bestCostByNode.set(to, nextCost);
-      openQueue.push({
-        nodeId: to,
-        cost: nextCost,
-        parent: current,
-        viaEdgeId: edge.id,
-      });
-
-      evaluatedNeighbors.push({
-        edgeId: edge.id,
-        fromNodeId: current.nodeId,
-        toNodeId: to,
-        toNodeName: targetNode?.name ?? to,
-        stepCost: Number(stepCost.toFixed(3)),
-        gOld: knownBest !== undefined ? Number(knownBest.toFixed(3)) : null,
-        gNew: Number(nextCost.toFixed(3)),
-        nextCost: Number(nextCost.toFixed(3)),
-        action: "push",
-        statusText: "diterima (lebih murah)",
-      });
     }
 
     const chain = [];
@@ -276,6 +280,28 @@ function buildStepByStepFrames({
       openCount: activeCandidates.length,
       isGoal,
     });
+
+    if (isGoal && isLargeGraph) {
+      break;
+    }
+  }
+
+  // Jika jumlah iterasi sangat besar pada jaringan jalan raya nyata, kompres ke ~120 frame kunci
+  // (selalu menyertakan frame awal, sampling merata proses ekspansi Open/Closed, dan frame Goal akhir)
+  if (frames.length > 120) {
+    const sampled = [frames[0]];
+    const step = (frames.length - 1) / 118;
+    for (let i = 1; i < 118; i += 1) {
+      const idx = Math.round(i * step);
+      if (sampled[sampled.length - 1] !== frames[idx]) {
+        sampled.push(frames[idx]);
+      }
+    }
+    const lastFrame = frames[frames.length - 1];
+    if (sampled[sampled.length - 1] !== lastFrame) {
+      sampled.push(lastFrame);
+    }
+    return sampled;
   }
 
   return frames;
@@ -473,16 +499,18 @@ export function runShortestPathUCS({
     label: startNode.name,
   };
 
+  const isLargeGraph = nodes.length > 60;
   let maxQueueSize = openQueue.size;
   let expandedNodes = 0;
   let iteration = 0;
   const initialLogs = [];
+  const tailLogs = [];
   let goalState = null;
 
   while (!openQueue.isEmpty()) {
     const current = openQueue.pop();
 
-    // Lewati entri usang yang sudah pernah diekspansi dengan biaya lebih rendah
+    // Lewati entri usang yang sudah masuk Closed List dengan biaya lebih rendah
     if (closedSet.has(current.nodeId)) {
       continue;
     }
@@ -507,15 +535,23 @@ export function runShortestPathUCS({
         ? "Goal Reached"
         : iteration === 1
           ? "Start / Expanded"
-          : "Expanded",
+          : "Closed (Expanded)",
     };
 
     if (initialLogs.length < INITIAL_TRACE_LIMIT) {
       initialLogs.push(logEntry);
+    } else {
+      tailLogs.push(logEntry);
+      if (tailLogs.length > 15) {
+        tailLogs.shift();
+      }
     }
 
     if (isGoal && !goalState) {
       goalState = { state: current, logEntry };
+      if (isLargeGraph) {
+        break;
+      }
     }
 
     // Ekspansi seluruh tetangga dari node saat ini
@@ -572,8 +608,13 @@ export function runShortestPathUCS({
     };
   }
 
-  // Susun traceLogs (pastikan iterasi final selalu tercakup)
+  // Susun traceLogs (gabungkan 50 iterasi awal + 15 iterasi akhir menuju Goal)
   const traceLogs = [...initialLogs];
+  for (const tEntry of tailLogs) {
+    if (!traceLogs.some((e) => e.iteration === tEntry.iteration)) {
+      traceLogs.push(tEntry);
+    }
+  }
   const lastInitial = traceLogs[traceLogs.length - 1];
   if (!lastInitial || lastInitial.iteration !== goalState.logEntry.iteration) {
     traceLogs.push(goalState.logEntry);

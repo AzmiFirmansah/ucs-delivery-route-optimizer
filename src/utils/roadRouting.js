@@ -1,4 +1,9 @@
-import { estimateDurationMin, haversineDistanceKm } from "./geo.js";
+import {
+  createEdgeId,
+  estimateDurationMin,
+  estimateRoadDistanceKm,
+  haversineDistanceKm,
+} from "./geo.js";
 
 const VALHALLA_URL = "https://valhalla1.openstreetmap.de/route";
 const OSRM_BASE_URL = "https://router.project-osrm.org/route/v1";
@@ -663,4 +668,334 @@ export function getEdgePolyline(edge, fromNode, toNode, followRoads = true) {
   }
 
   return straightLine;
+}
+
+/**
+ * Menghubungkan sebuah node endpoint hasil pencarian alamat (Start atau Goal) ke graph
+ * jaringan jalan yang sudah ada:
+ * - Mempertahankan jaringan jalur yang sudah ada jika titik dekat dengan graph aktif,
+ *   dengan menghubungkan ke k simpul terdekat + titik lawan (Start <-> Goal).
+ * - Jika belum ada jaringan atau titik berada jauh di luar area graph aktif, membuat
+ *   jaringan persimpangan antara (junctions) yang diambil dari koridor jalan raya nyata
+ *   antara Start dan Goal sehingga pencarian jalur UCS tetap memiliki cabang eksplorasi.
+ */
+export async function buildAddressEndpointConnections({
+  startNode,
+  endNode,
+  existingNodes = [],
+  existingEdges = [],
+  vehicleMode = "driving",
+  followRoads = true,
+  includeDetours = true,
+}) {
+  if (!startNode || !endNode) {
+    return { nodes: existingNodes, edges: existingEdges };
+  }
+
+  const modeMeta = getVehicleModeMeta(vehicleMode);
+
+  // Pisahkan simpul perantara yang bukan endpoint hasil alamat lama
+  const baseJunctions = existingNodes.filter(
+    (n) =>
+      n.id !== startNode.id &&
+      n.id !== endNode.id &&
+      !n.isAutoCorridorJunction,
+  );
+
+  const directDistKm = Math.max(
+    0.2,
+    haversineDistanceKm(
+      startNode.lat,
+      startNode.lng,
+      endNode.lat,
+      endNode.lng,
+    ),
+  );
+
+  // Cek apakah jaringan jalur yang sudah ada berada di koridor sekitar Start & Goal
+  let nearestStartKm = Infinity;
+  let nearestEndKm = Infinity;
+  for (const n of baseJunctions) {
+    const ds = haversineDistanceKm(startNode.lat, startNode.lng, n.lat, n.lng);
+    const de = haversineDistanceKm(endNode.lat, endNode.lng, n.lat, n.lng);
+    if (ds < nearestStartKm) nearestStartKm = ds;
+    if (de < nearestEndKm) nearestEndKm = de;
+  }
+
+  const corridorRadiusKm = Math.max(8, directDistKm * 1.4);
+  const canAttachToExistingGraph =
+    baseJunctions.length >= 2 &&
+    nearestStartKm <= corridorRadiusKm &&
+    nearestEndKm <= corridorRadiusKm;
+
+  const buildSingleOrAltEdges = async (nodeA, nodeB, allowAlternatives = false) => {
+    const baseId = createEdgeId(nodeA.id, nodeB.id);
+    if (!followRoads) {
+      const dist = estimateRoadDistanceKm(
+        nodeA.lat,
+        nodeA.lng,
+        nodeB.lat,
+        nodeB.lng,
+      );
+      return [
+        {
+          id: baseId,
+          from: nodeA.id,
+          to: nodeB.id,
+          distanceKm: dist,
+          durationMin: estimateDurationMin(dist, modeMeta.fallbackSpeedKmh),
+          isManual: false,
+          geometry: null,
+          isRoadSnapped: false,
+        },
+      ];
+    }
+
+    if (allowAlternatives) {
+      const routes = await fetchRoadAlternatives(nodeA, nodeB, {
+        vehicleMode,
+        maxBranches: 3,
+      });
+      if (routes.length > 0) {
+        return routes.map((r, idx) => ({
+          id: idx === 0 ? baseId : `${baseId}__alt-${idx}`,
+          from: nodeA.id,
+          to: nodeB.id,
+          distanceKm: r.distanceKm,
+          durationMin: r.durationMin,
+          isManual: false,
+          geometry: r.geometry,
+          isRoadSnapped: true,
+          isDetour: idx > 0,
+          ...(routes.length > 1
+            ? { branchLabel: idx === 0 ? "Jalur Utama" : `Jalur Memutar ${idx}` }
+            : {}),
+        }));
+      }
+    } else {
+      const road = await fetchRoadSegment(nodeA, nodeB, { vehicleMode });
+      if (road) {
+        return [
+          {
+            id: baseId,
+            from: nodeA.id,
+            to: nodeB.id,
+            distanceKm: road.distanceKm,
+            durationMin: road.durationMin,
+            isManual: false,
+            geometry: road.geometry,
+            isRoadSnapped: true,
+          },
+        ];
+      }
+    }
+
+    const fallbackDist = estimateRoadDistanceKm(
+      nodeA.lat,
+      nodeA.lng,
+      nodeB.lat,
+      nodeB.lng,
+    );
+    return [
+      {
+        id: baseId,
+        from: nodeA.id,
+        to: nodeB.id,
+        distanceKm: fallbackDist,
+        durationMin: estimateDurationMin(
+          fallbackDist,
+          modeMeta.fallbackSpeedKmh,
+        ),
+        isManual: false,
+        geometry: null,
+        isRoadSnapped: false,
+      },
+    ];
+  };
+
+  if (canAttachToExistingGraph) {
+    const validIds = new Set([
+      startNode.id,
+      endNode.id,
+      ...baseJunctions.map((n) => n.id),
+    ]);
+
+    // Pertahankan seluruh edge antar-junction yang sudah ada
+    const preservedEdges = existingEdges.filter(
+      (e) =>
+        validIds.has(e.from) &&
+        validIds.has(e.to) &&
+        e.from !== startNode.id &&
+        e.to !== startNode.id &&
+        e.from !== endNode.id &&
+        e.to !== endNode.id,
+    );
+
+    const kNearest = Math.min(3, baseJunctions.length);
+    const nearestToStart = [...baseJunctions]
+      .sort(
+        (a, b) =>
+          haversineDistanceKm(startNode.lat, startNode.lng, a.lat, a.lng) -
+          haversineDistanceKm(startNode.lat, startNode.lng, b.lat, b.lng),
+      )
+      .slice(0, kNearest);
+
+    const nearestToEnd = [...baseJunctions]
+      .sort(
+        (a, b) =>
+          haversineDistanceKm(endNode.lat, endNode.lng, a.lat, a.lng) -
+          haversineDistanceKm(endNode.lat, endNode.lng, b.lat, b.lng),
+      )
+      .slice(0, kNearest);
+
+    const pairsToBuild = [];
+    const seenPairs = new Set(
+      preservedEdges.map((e) => createEdgeId(e.from, e.to)),
+    );
+
+    const enqueuePair = (a, b, allowAlt = false) => {
+      if (!a || !b || a.id === b.id) return;
+      const pid = createEdgeId(a.id, b.id);
+      if (seenPairs.has(pid)) return;
+      seenPairs.add(pid);
+      pairsToBuild.push({ a, b, allowAlt });
+    };
+
+    for (const jn of nearestToStart) {
+      enqueuePair(startNode, jn, false);
+    }
+    for (const jn of nearestToEnd) {
+      enqueuePair(endNode, jn, false);
+    }
+    // Tambahkan juga jalur langsung Start <-> Goal (+ alternatif memutar bila aktif)
+    enqueuePair(startNode, endNode, includeDetours);
+
+    const builtGroups = await Promise.all(
+      pairsToBuild.map(({ a, b, allowAlt }) =>
+        buildSingleOrAltEdges(a, b, allowAlt),
+      ),
+    );
+
+    return {
+      nodes: [startNode, ...baseJunctions, endNode],
+      edges: [...preservedEdges, ...builtGroups.flat()],
+    };
+  }
+
+  // Koridor baru di luar area graph lama: bangun jaringan persimpangan jalan raya nyata
+  const altRoutes = followRoads
+    ? await fetchRoadAlternatives(startNode, endNode, {
+        vehicleMode,
+        maxBranches: 3,
+      })
+    : [];
+
+  if (altRoutes.length === 0) {
+    const fallbackEdges = await buildSingleOrAltEdges(
+      startNode,
+      endNode,
+      includeDetours,
+    );
+    return {
+      nodes: [startNode, endNode],
+      edges: fallbackEdges,
+    };
+  }
+
+  // Ekstrak titik persimpangan internal dari rute utama dan rute alternatif
+  // sehingga UCS mengevaluasi percabangan multi-jalur nyata antara Start dan Goal
+  const corridorJunctions = [];
+  const sampleFractions = altRoutes.length > 1 ? [0.34, 0.67] : [0.28, 0.52, 0.76];
+
+  altRoutes.forEach((route, rIdx) => {
+    const pts = route.geometry ?? [];
+    if (pts.length < 6) return;
+    sampleFractions.forEach((frac, fIdx) => {
+      const ptIdx = Math.max(
+        1,
+        Math.min(pts.length - 2, Math.round((pts.length - 1) * frac)),
+      );
+      const [lat, lng] = pts[ptIdx];
+      const tooClose = [startNode, endNode, ...corridorJunctions].some(
+        (n) => haversineDistanceKm(lat, lng, n.lat, n.lng) < Math.max(0.18, directDistKm * 0.08),
+      );
+      if (tooClose) return;
+      corridorJunctions.push({
+        id: `corridor-jn-${rIdx + 1}-${fIdx + 1}`,
+        name: `Simpang Jalur ${corridorJunctions.length + 1}`,
+        lat: Number(lat.toFixed(5)),
+        lng: Number(lng.toFixed(5)),
+        isAutoCorridorJunction: true,
+        routeBranchIndex: rIdx,
+        fractionOrder: fIdx,
+      });
+    });
+  });
+
+  if (corridorJunctions.length === 0) {
+    const directEdges = await buildSingleOrAltEdges(
+      startNode,
+      endNode,
+      includeDetours,
+    );
+    return {
+      nodes: [startNode, endNode],
+      edges: directEdges,
+    };
+  }
+
+  const pairQueue = [];
+  const pairSeen = new Set();
+  const addPair = (a, b) => {
+    if (!a || !b || a.id === b.id) return;
+    const pid = createEdgeId(a.id, b.id);
+    if (pairSeen.has(pid)) return;
+    pairSeen.add(pid);
+    pairQueue.push([a, b]);
+  };
+
+  // Rantai tiap cabang rute: Start -> Simpang Cabang -> ... -> Goal
+  const byBranch = new Map();
+  for (const jn of corridorJunctions) {
+    const list = byBranch.get(jn.routeBranchIndex) ?? [];
+    list.push(jn);
+    byBranch.set(jn.routeBranchIndex, list);
+  }
+
+  const branchLists = Array.from(byBranch.values());
+  for (const list of branchLists) {
+    list.sort((a, b) => a.fractionOrder - b.fractionOrder);
+    let prev = startNode;
+    for (const curr of list) {
+      addPair(prev, curr);
+      prev = curr;
+    }
+    addPair(prev, endNode);
+  }
+
+  // Hubungkan silang antar-cabang pada posisi urutan yang berdekatan agar graph bercabang
+  if (branchLists.length > 1) {
+    const primaryList = branchLists[0];
+    for (let b = 1; b < branchLists.length; b += 1) {
+      const otherList = branchLists[b];
+      for (let i = 0; i < Math.min(primaryList.length, otherList.length); i += 1) {
+        addPair(primaryList[i], otherList[i]);
+      }
+    }
+  } else if (corridorJunctions.length >= 2) {
+    // Jika hanya 1 rute utama, tambahkan chord penghubung alternatif untuk percabangan graph
+    addPair(startNode, corridorJunctions[1]);
+    if (corridorJunctions.length >= 3) {
+      addPair(corridorJunctions[0], corridorJunctions[2]);
+    }
+  }
+
+  const edgeGroups = await Promise.all(
+    pairQueue.map(([a, b]) => buildSingleOrAltEdges(a, b, false)),
+  );
+
+  return {
+    nodes: [startNode, ...corridorJunctions, endNode],
+    edges: edgeGroups.flat(),
+  };
 }
