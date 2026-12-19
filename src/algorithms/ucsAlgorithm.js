@@ -3,6 +3,81 @@ import { MinHeap } from "./minHeap.js";
 const INITIAL_TRACE_LIMIT = 50;
 
 /**
+ * Mengklasifikasikan edge graph menjadi:
+ * - deadEndEdgeIds: jalur buntu (tidak dapat mengarah ke endNodeId / Simpul 2)
+ * - deadEndNodeIds: simpul buntu hasil leaf-peeling
+ * - validEdgeIds: jalur yang terhubung dalam komponen jalur menuju Simpul 2
+ */
+export function classifyDeadEndEdges({ nodes, edges, startNodeId, endNodeId }) {
+  const remainingAdj = new Map();
+  const edgeById = new Map();
+
+  for (const node of nodes ?? []) {
+    remainingAdj.set(node.id, new Set());
+  }
+
+  for (const edge of edges ?? []) {
+    edgeById.set(edge.id, edge);
+    if (!remainingAdj.has(edge.from)) remainingAdj.set(edge.from, new Set());
+    if (!remainingAdj.has(edge.to)) remainingAdj.set(edge.to, new Set());
+    remainingAdj.get(edge.from).add(edge.id);
+    remainingAdj.get(edge.to).add(edge.id);
+  }
+
+  const deadEndNodeIds = new Set();
+  const deadEndEdgeIds = new Set();
+  const queue = [];
+
+  for (const [nodeId, incidentEdges] of remainingAdj.entries()) {
+    if (nodeId === startNodeId || nodeId === endNodeId) continue;
+    if (incidentEdges.size <= 1) {
+      queue.push(nodeId);
+    }
+  }
+
+  while (queue.length > 0) {
+    const nodeId = queue.shift();
+    if (deadEndNodeIds.has(nodeId)) continue;
+    if (nodeId === startNodeId || nodeId === endNodeId) continue;
+
+    deadEndNodeIds.add(nodeId);
+    const incident = [...(remainingAdj.get(nodeId) ?? [])];
+    for (const edgeId of incident) {
+      deadEndEdgeIds.add(edgeId);
+      const edge = edgeById.get(edgeId);
+      if (!edge) continue;
+      const otherId = edge.from === nodeId ? edge.to : edge.from;
+      const otherSet = remainingAdj.get(otherId);
+      if (otherSet) {
+        otherSet.delete(edgeId);
+        if (
+          otherId !== startNodeId &&
+          otherId !== endNodeId &&
+          otherSet.size <= 1 &&
+          !deadEndNodeIds.has(otherId)
+        ) {
+          queue.push(otherId);
+        }
+      }
+      remainingAdj.get(nodeId)?.delete(edgeId);
+    }
+  }
+
+  const validEdgeIds = new Set();
+  for (const edge of edges ?? []) {
+    if (!deadEndEdgeIds.has(edge.id)) {
+      validEdgeIds.add(edge.id);
+    }
+  }
+
+  return {
+    deadEndEdgeIds: [...deadEndEdgeIds],
+    deadEndNodeIds: [...deadEndNodeIds],
+    validEdgeIds: [...validEdgeIds],
+  };
+}
+
+/**
  * Menghitung Composite Cost non-negatif untuk edge (u -> v):
  * Cost(u, v) = (w1 * jarak_km) + (w2 * waktu_menit)
  */
@@ -36,9 +111,12 @@ function buildStepByStepFrames({
     nodeId: startNode.id,
     cost: 0,
     parent: null,
+    viaEdgeId: null,
   });
 
   const frames = [];
+  const touchedEdgesMap = new Map();
+  const settledEdgeIds = new Set();
   let iteration = 0;
 
   while (!openQueue.isEmpty()) {
@@ -46,6 +124,16 @@ function buildStepByStepFrames({
     if (closedSet.has(current.nodeId)) continue;
 
     closedSet.add(current.nodeId);
+    if (current.viaEdgeId) {
+      settledEdgeIds.add(current.viaEdgeId);
+      const prevEntry = touchedEdgesMap.get(current.viaEdgeId);
+      if (prevEntry) {
+        touchedEdgesMap.set(current.viaEdgeId, {
+          ...prevEntry,
+          status: "settled",
+        });
+      }
+    }
     iteration += 1;
 
     const isGoal = current.nodeId === endNode.id;
@@ -59,6 +147,16 @@ function buildStepByStepFrames({
         const nextCost = current.cost + stepCost;
 
         if (closedSet.has(to)) {
+          if (!touchedEdgesMap.has(edge.id)) {
+            touchedEdgesMap.set(edge.id, {
+              edgeId: edge.id,
+              fromId: current.nodeId,
+              toId: to,
+              status: "far-branch",
+              cost: Number(nextCost.toFixed(3)),
+              isDetour: Boolean(edge.isDetour),
+            });
+          }
           evaluatedNeighbors.push({
             edgeId: edge.id,
             toNodeId: to,
@@ -72,6 +170,16 @@ function buildStepByStepFrames({
 
         const knownBest = bestCostByNode.get(to);
         if (knownBest !== undefined && nextCost >= knownBest) {
+          if (!touchedEdgesMap.has(edge.id)) {
+            touchedEdgesMap.set(edge.id, {
+              edgeId: edge.id,
+              fromId: current.nodeId,
+              toId: to,
+              status: "far-branch",
+              cost: Number(nextCost.toFixed(3)),
+              isDetour: Boolean(edge.isDetour),
+            });
+          }
           evaluatedNeighbors.push({
             edgeId: edge.id,
             toNodeId: to,
@@ -83,11 +191,23 @@ function buildStepByStepFrames({
           continue;
         }
 
+        if (!settledEdgeIds.has(edge.id)) {
+          touchedEdgesMap.set(edge.id, {
+            edgeId: edge.id,
+            fromId: current.nodeId,
+            toId: to,
+            status: edge.isDetour ? "far-branch" : "frontier",
+            cost: Number(nextCost.toFixed(3)),
+            isDetour: Boolean(edge.isDetour),
+          });
+        }
+
         bestCostByNode.set(to, nextCost);
         openQueue.push({
           nodeId: to,
           cost: nextCost,
           parent: current,
+          viaEdgeId: edge.id,
         });
 
         evaluatedNeighbors.push({
@@ -102,12 +222,17 @@ function buildStepByStepFrames({
     }
 
     const chain = [];
+    const edgeChain = [];
     let ptr = current;
     while (ptr) {
       chain.push(ptr.nodeId);
+      if (ptr.viaEdgeId) {
+        edgeChain.push(ptr.viaEdgeId);
+      }
       ptr = ptr.parent;
     }
     chain.reverse();
+    edgeChain.reverse();
 
     // Ambil top-4 kandidat aktif di Priority Queue (tanpa memutasi heap)
     const activeCandidates = [];
@@ -131,7 +256,11 @@ function buildStepByStepFrames({
       nodeName: currentNode?.name ?? current.nodeId,
       cumulativeCost: Number(current.cost.toFixed(4)),
       pathNodeIds: chain,
+      pathEdgeIds: edgeChain,
       evaluatedNeighbors,
+      waveEdges: Array.from(touchedEdgesMap.values()),
+      closedNodeIds: Array.from(closedSet),
+      openNodeIds: Array.from(seenQueueIds),
       topOpenQueue,
       closedCount: closedSet.size,
       openCount: activeCandidates.length,
@@ -162,35 +291,39 @@ export function runShortestPathUCS({
   if (!nodes || nodes.length < 2) {
     return {
       success: false,
-      error: "Tambahkan minimal 2 titik lokasi pada peta untuk mencari jalur terdekat.",
+      error:
+        "Tambahkan minimal 2 titik lokasi pada peta untuk mencari jalur terdekat.",
     };
   }
 
   const startNode = startNodeId
-    ? nodes.find((n) => n.id === startNodeId) ?? null
+    ? (nodes.find((n) => n.id === startNodeId) ?? null)
     : null;
   const endNode = endNodeId
-    ? nodes.find((n) => n.id === endNodeId) ?? null
+    ? (nodes.find((n) => n.id === endNodeId) ?? null)
     : null;
 
   if (!startNode) {
     return {
       success: false,
-      error: "Titik Start State belum dipilih. Pilih titik awal terlebih dahulu.",
+      error:
+        "Titik Start State belum dipilih. Pilih titik awal terlebih dahulu.",
     };
   }
 
   if (!endNode) {
     return {
       success: false,
-      error: "Titik Goal State belum dipilih. Pilih titik tujuan terlebih dahulu.",
+      error:
+        "Titik Goal State belum dipilih. Pilih titik tujuan terlebih dahulu.",
     };
   }
 
   if (startNode.id === endNode.id) {
     return {
       success: false,
-      error: "Titik Start State dan Goal State harus berbeda agar jalur dapat dicari.",
+      error:
+        "Titik Start State dan Goal State harus berbeda agar jalur dapat dicari.",
     };
   }
 
@@ -198,14 +331,16 @@ export function runShortestPathUCS({
   if (weightSum <= 0) {
     return {
       success: false,
-      error: "Minimal satu bobot Composite Cost (w1 atau w2) harus lebih besar dari 0.",
+      error:
+        "Minimal satu bobot Composite Cost (w1 atau w2) harus lebih besar dari 0.",
     };
   }
 
   if (!edges || edges.length === 0) {
     return {
       success: false,
-      error: "Graph belum memiliki edge jalur. Hubungkan antar-titik terlebih dahulu.",
+      error:
+        "Graph belum memiliki edge jalur. Hubungkan antar-titik terlebih dahulu.",
     };
   }
 
@@ -261,7 +396,9 @@ export function runShortestPathUCS({
     iteration += 1;
 
     const currentNode = nodeMap.get(current.nodeId);
-    const parentNode = current.parent ? nodeMap.get(current.parent.nodeId) : null;
+    const parentNode = current.parent
+      ? nodeMap.get(current.parent.nodeId)
+      : null;
     const isGoal = current.nodeId === endNode.id;
 
     const logEntry = {
@@ -395,6 +532,18 @@ export function runShortestPathUCS({
     label: endNode.name,
   };
 
+  const primaryEdgeIds = pathEdges.map((e) => e.edgeId);
+  const primarySet = new Set(primaryEdgeIds);
+  const { deadEndEdgeIds, deadEndNodeIds, validEdgeIds } = classifyDeadEndEdges(
+    {
+      nodes,
+      edges,
+      startNodeId: startNode.id,
+      endNodeId: endNode.id,
+    },
+  );
+  const secondaryEdgeIds = validEdgeIds.filter((id) => !primarySet.has(id));
+
   return {
     success: true,
     startState: startStateMeta,
@@ -410,6 +559,12 @@ export function runShortestPathUCS({
       totalCost: Number(goalState.state.cost.toFixed(4)),
       totalDistanceKm: Number(totalDistanceKm.toFixed(2)),
       totalDurationMin: Number(totalDurationMin.toFixed(1)),
+    },
+    routeClassification: {
+      primaryEdgeIds,
+      secondaryEdgeIds,
+      deadEndEdgeIds,
+      deadEndNodeIds,
     },
     metrics: {
       expandedNodes,

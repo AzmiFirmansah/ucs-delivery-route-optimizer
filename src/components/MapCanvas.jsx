@@ -19,6 +19,7 @@ import {
   EyeOff,
   Flag,
   GitBranch,
+  GitFork,
   MapPin,
   Move,
   Pause,
@@ -40,6 +41,7 @@ import {
   formatDurationMin,
 } from "../utils/geo";
 import { getEdgePolyline } from "../utils/roadRouting";
+import { classifyDeadEndEdges } from "../algorithms/ucsAlgorithm";
 
 const OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 const OSM_ATTRIBUTION =
@@ -113,13 +115,7 @@ function createNodeIcon({
   const fontSize = isStartNode || isEndNode ? 12 : 11;
 
   const roleTagText =
-    isStartNode && isEndNode
-      ? "S·E"
-      : isStartNode
-        ? "S"
-        : isEndNode
-          ? "E"
-          : "";
+    isStartNode && isEndNode ? "S·E" : isStartNode ? "S" : isEndNode ? "E" : "";
 
   const roleBadgeHtml = roleTagText
     ? `<span style="
@@ -308,6 +304,8 @@ export default function MapCanvas({
   onToggleEdgeLabels,
   followRoads = true,
   onToggleFollowRoads,
+  includeDetours = true,
+  onToggleDetours,
   fitTrigger,
   statusNotice,
   onAddNode,
@@ -316,6 +314,7 @@ export default function MapCanvas({
   onConnectNodes,
   onUpdateEdge,
   onRecalculateEdge,
+  onFindDetoursForEdge,
   onDeleteEdge,
   selectedEdgeId,
   onSelectEdge,
@@ -344,17 +343,50 @@ export default function MapCanvas({
   const optimalRoute =
     ucsResult?.success && !isExploringPlayback ? ucsResult.route : null;
 
+  const liveClassification = useMemo(
+    () =>
+      classifyDeadEndEdges({
+        nodes,
+        edges,
+        startNodeId,
+        endNodeId,
+      }),
+    [nodes, edges, startNodeId, endNodeId],
+  );
+
+  const deadEndEdgeIdSet = useMemo(() => {
+    if (ucsResult?.success && ucsResult.routeClassification?.deadEndEdgeIds) {
+      return new Set(ucsResult.routeClassification.deadEndEdgeIds);
+    }
+    return new Set(liveClassification.deadEndEdgeIds);
+  }, [ucsResult, liveClassification]);
+
+  const secondaryEdgeIdSet = useMemo(() => {
+    if (ucsResult?.success && ucsResult.routeClassification?.secondaryEdgeIds) {
+      return new Set(ucsResult.routeClassification.secondaryEdgeIds);
+    }
+    return new Set();
+  }, [ucsResult]);
+
   const explorationPositions = useMemo(() => {
     if (!isExploringPlayback || !activeFrame?.pathNodeIds) return [];
     const ids = activeFrame.pathNodeIds;
     if (ids.length < 2) return [];
 
     const stitched = [];
+    const edgeIds = activeFrame.pathEdgeIds ?? [];
     for (let i = 0; i < ids.length - 1; i += 1) {
       const u = nodeMap.get(ids[i]);
       const v = nodeMap.get(ids[i + 1]);
       if (!u || !v) continue;
-      const edge = edgeMap.get(createEdgeId(u.id, v.id));
+      const edge =
+        (edgeIds[i] ? edgeMap.get(edgeIds[i]) : null) ??
+        edgeMap.get(createEdgeId(u.id, v.id)) ??
+        edges.find(
+          (e) =>
+            (e.from === u.id && e.to === v.id) ||
+            (e.from === v.id && e.to === u.id),
+        );
       const segPoints = getEdgePolyline(edge, u, v, followRoads);
       if (stitched.length > 0 && segPoints.length > 0) {
         stitched.push(...segPoints.slice(1));
@@ -363,7 +395,27 @@ export default function MapCanvas({
       }
     }
     return stitched;
-  }, [isExploringPlayback, activeFrame, nodeMap, edgeMap, followRoads]);
+  }, [isExploringPlayback, activeFrame, nodeMap, edgeMap, edges, followRoads]);
+
+  const waveSegments = useMemo(() => {
+    if (!isExploringPlayback || !activeFrame?.waveEdges) return [];
+    const order = { "far-branch": 0, settled: 1, frontier: 2 };
+    return activeFrame.waveEdges
+      .map((we) => {
+        const edge = edgeMap.get(we.edgeId);
+        const fromNode = nodeMap.get(we.fromId);
+        const toNode = nodeMap.get(we.toId);
+        if (!edge || !fromNode || !toNode) return null;
+        return {
+          key: `wave-${we.edgeId}-${we.status}`,
+          status: we.status,
+          isDetour: we.isDetour || Boolean(edge.isDetour),
+          positions: getEdgePolyline(edge, fromNode, toNode, followRoads),
+        };
+      })
+      .filter(Boolean)
+      .sort((a, b) => (order[a.status] ?? 0) - (order[b.status] ?? 0));
+  }, [isExploringPlayback, activeFrame, edgeMap, nodeMap, followRoads]);
 
   const frontierSegments = useMemo(() => {
     if (!isExploringPlayback || !activeFrame?.evaluatedNeighbors) return [];
@@ -431,8 +483,7 @@ export default function MapCanvas({
   const activePendingNodeCoord =
     activeMode === "add-node" ? pendingNodeCoord : null;
   const isRelocatingSelectedNode =
-    Boolean(selectedNode) &&
-    (isPickingNodeCoord || activeMode === "move-node");
+    Boolean(selectedNode) && (isPickingNodeCoord || activeMode === "move-node");
   const useCrosshairCursor =
     isRelocatingSelectedNode || activeMode === "add-node";
 
@@ -572,6 +623,9 @@ export default function MapCanvas({
 
             const isSelected = edge.id === selectedEdgeId;
             const isOptimal = optimalEdgeIdSet.has(edge.id);
+            const isDeadEnd = !isOptimal && deadEndEdgeIdSet.has(edge.id);
+            const isSecondary =
+              !isOptimal && !isDeadEnd && secondaryEdgeIdSet.has(edge.id);
             const routeCosts = routeCostByEdge.get(edge.id);
 
             const tooltipClass = isSelected
@@ -591,9 +645,13 @@ export default function MapCanvas({
               optimalRoute || isExploringPlayback,
             );
             const isMutedBackgroundEdge =
-              Boolean(optimalRoute) && !isOptimal && !isSelected;
+              Boolean(optimalRoute) &&
+              !isOptimal &&
+              !isSelected &&
+              !isDeadEnd &&
+              !isSecondary;
 
-            const edgeLabelText =
+            const baseLabelText =
               criterionMode === "distance"
                 ? formatDistanceKm(edge.distanceKm)
                 : criterionMode === "time"
@@ -603,31 +661,44 @@ export default function MapCanvas({
                         ? ` · C ${routeCosts.map((c) => c.toFixed(2)).join(" + ")}`
                         : ""
                     }`;
+            const labelParts = [];
+            if (edge.branchLabel) labelParts.push(edge.branchLabel);
+            labelParts.push(baseLabelText);
+            if (isDeadEnd) labelParts.push("Buntu");
+            const edgeLabelText = labelParts.join(" · ");
 
             return (
               <Fragment
-                key={`${edge.id}-${fromNode.lat.toFixed(4)},${fromNode.lng.toFixed(4)}-${toNode.lat.toFixed(4)},${toNode.lng.toFixed(4)}-${criterionMode}-${edge.distanceKm}-${edge.durationMin}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
+                key={`${edge.id}-${fromNode.lat.toFixed(4)},${fromNode.lng.toFixed(4)}-${toNode.lat.toFixed(4)},${toNode.lng.toFixed(4)}-${criterionMode}-${edge.distanceKm}-${edge.durationMin}-${showEdgeLabels ? "lbl" : "nolbl"}-${isSelected ? "sel" : isOptimal ? "opt" : isDeadEnd ? "dead" : isSecondary ? "sec" : optimalRoute ? "muted" : hasActiveRouteOverlay ? "dim" : "norm"}-${followRoads && edge.isRoadSnapped ? "road" : "line"}`}
               >
                 {!isOptimal && (
                   <Polyline
                     positions={positions}
                     interactive={false}
                     pathOptions={{
-                      color: "#141111",
+                      color: isDeadEnd ? "#500724" : "#141111",
                       weight: isSelected
                         ? 8
-                        : isMutedBackgroundEdge
-                          ? 3.5
-                          : hasActiveRouteOverlay
-                            ? 5
-                            : 6.25,
+                        : isDeadEnd
+                          ? 6
+                          : isSecondary
+                            ? 5.25
+                            : isMutedBackgroundEdge
+                              ? 3.5
+                              : hasActiveRouteOverlay
+                                ? 5
+                                : 6.25,
                       opacity: isSelected
                         ? 0.92
-                        : isMutedBackgroundEdge
-                          ? 0.16
-                          : hasActiveRouteOverlay
-                            ? 0.55
-                            : 0.85,
+                        : isDeadEnd
+                          ? 0.8
+                          : isSecondary
+                            ? 0.65
+                            : isMutedBackgroundEdge
+                              ? 0.16
+                              : hasActiveRouteOverlay
+                                ? 0.55
+                                : 0.85,
                       lineCap: "round",
                       lineJoin: "round",
                     }}
@@ -638,26 +709,40 @@ export default function MapCanvas({
                   pathOptions={{
                     color: isSelected
                       ? "#F5F0EE"
-                      : isMutedBackgroundEdge
-                        ? "#574D4B"
-                        : "#6096C8",
+                      : edge.isDetour && !isOptimal
+                        ? "#B45309"
+                        : isMutedBackgroundEdge
+                          ? "#574D4B"
+                          : "#6096C8",
                     weight: isSelected
                       ? 4.25
-                      : isMutedBackgroundEdge
-                        ? 1.75
-                        : hasActiveRouteOverlay
-                          ? 2.5
-                          : 3.25,
+                      : isDeadEnd
+                        ? 3.25
+                        : isSecondary
+                          ? 2.75
+                          : edge.isDetour && !isOptimal
+                            ? 2.25
+                            : isMutedBackgroundEdge
+                              ? 1.75
+                              : hasActiveRouteOverlay
+                                ? 2.5
+                                : 3.25,
                     dashArray: isSelected || isOptimal ? undefined : "7 5",
                     opacity: isSelected
                       ? 1
                       : isOptimal
                         ? 0.18
-                        : isMutedBackgroundEdge
-                          ? 0.28
-                          : hasActiveRouteOverlay
-                            ? 0.55
-                            : 0.92,
+                        : isDeadEnd
+                          ? 0.92
+                          : isSecondary
+                            ? 0.68
+                            : edge.isDetour
+                              ? 0.42
+                              : isMutedBackgroundEdge
+                                ? 0.28
+                                : hasActiveRouteOverlay
+                                  ? 0.55
+                                  : 0.92,
                     lineCap: "round",
                     lineJoin: "round",
                   }}
@@ -671,21 +756,86 @@ export default function MapCanvas({
                     },
                   }}
                 >
-                  {showEdgeLabels && (!optimalRoute || isOptimal || isSelected) && (
-                    <Tooltip
-                      permanent
-                      direction="center"
-                      className={tooltipClass}
-                    >
-                      {edgeLabelText}
-                    </Tooltip>
-                  )}
+                  {showEdgeLabels &&
+                    (!optimalRoute || isOptimal || isSelected || isDeadEnd) && (
+                      <Tooltip
+                        permanent
+                        direction="center"
+                        className={tooltipClass}
+                      >
+                        {edgeLabelText}
+                      </Tooltip>
+                    )}
                 </Polyline>
               </Fragment>
             );
           })}
 
-          {/* Live UCS Step-by-Step Exploration Overlay */}
+          {/* Live UCS Water-Spreading Wave & Step-by-Step Exploration Overlay */}
+          {isExploringPlayback &&
+            waveSegments.map((seg) => {
+              if (seg.status === "far-branch") {
+                return (
+                  <Polyline
+                    key={seg.key}
+                    positions={seg.positions}
+                    interactive={false}
+                    pathOptions={{
+                      color: seg.isDetour ? "#B45309" : "#94A3B8",
+                      weight: 2.5,
+                      dashArray: "5 5",
+                      opacity: 0.42,
+                      lineCap: "round",
+                      lineJoin: "round",
+                    }}
+                  />
+                );
+              }
+              if (seg.status === "settled") {
+                return (
+                  <Fragment key={seg.key}>
+                    <Polyline
+                      positions={seg.positions}
+                      interactive={false}
+                      pathOptions={{
+                        color: "#0F172A",
+                        weight: 6,
+                        opacity: 0.45,
+                        lineCap: "round",
+                        lineJoin: "round",
+                      }}
+                    />
+                    <Polyline
+                      positions={seg.positions}
+                      interactive={false}
+                      pathOptions={{
+                        color: "#2563EB",
+                        weight: 3.5,
+                        opacity: 0.82,
+                        lineCap: "round",
+                        lineJoin: "round",
+                      }}
+                    />
+                  </Fragment>
+                );
+              }
+              return (
+                <Polyline
+                  key={seg.key}
+                  positions={seg.positions}
+                  interactive={false}
+                  pathOptions={{
+                    color: "#38BDF8",
+                    weight: 3.25,
+                    dashArray: "6 4",
+                    opacity: 0.9,
+                    lineCap: "round",
+                    lineJoin: "round",
+                  }}
+                />
+              );
+            })}
+
           {isExploringPlayback &&
             frontierSegments.map((seg) => (
               <Polyline
@@ -946,6 +1096,26 @@ export default function MapCanvas({
               Ikuti Jalan
             </button>
           )}
+          {onToggleDetours && (
+            <button
+              type="button"
+              onClick={onToggleDetours}
+              aria-pressed={includeDetours}
+              title={
+                includeDetours
+                  ? "Menampilkan percabangan jalur memutar antar simpul terhubung"
+                  : "Aktifkan untuk mencari percabangan jalur memutar"
+              }
+              className={`h-8 px-2.5 rounded-[4px] border text-xs font-semibold inline-flex items-center gap-1.5 shadow-sm transition-colors duration-150 cursor-pointer ${
+                includeDetours
+                  ? "bg-[#282222] border-[#6B5E5B] text-[#F5F0EE]"
+                  : "bg-[#141111] border-[#332B2B] text-[#B3A6A2] hover:bg-[#1E1919] hover:text-[#F5F0EE]"
+              }`}
+            >
+              <GitFork className="w-3.5 h-3.5" strokeWidth={1.75} />
+              Jalur Memutar
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleEdgeLabels}
@@ -1172,6 +1342,11 @@ export default function MapCanvas({
                 ? () => onRecalculateEdge(selectedEdge.id)
                 : null
             }
+            onFindDetours={
+              onFindDetoursForEdge && !selectedEdge.isDetour && followRoads
+                ? () => onFindDetoursForEdge(selectedEdge.id)
+                : null
+            }
             onSave={(updates, shouldClose = true) => {
               onUpdateEdge(selectedEdge.id, updates);
               if (shouldClose) {
@@ -1379,12 +1554,16 @@ export default function MapCanvas({
                 Goal (E)
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-4 border-t-[2.5px] border-dashed border-[#6096C8]" />
-                Jalur Graph
+                <span className="w-4 border-t-[3px] border-[#DC2626]" />
+                Jalur Primer
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-4 border-t-[3px] border-[#DC2626]" />
-                Jalur Terdekat
+                <span className="w-4 border-t-[2.5px] border-dashed border-[#6096C8]" />
+                Jalur Sekunder
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-4 border-t-[2.5px] border-dashed border-[#EC4899]" />
+                Jalur Buntu
               </span>
             </div>
 
@@ -1410,6 +1589,7 @@ function EdgeEditorPanel({
   toNode,
   followRoads = true,
   onRecalculate,
+  onFindDetours,
   onSave,
   onDelete,
   onClose,
@@ -1418,6 +1598,7 @@ function EdgeEditorPanel({
   const [durationInput, setDurationInput] = useState(String(edge.durationMin));
   const [isDirty, setIsDirty] = useState(false);
   const [isRecalculating, setIsRecalculating] = useState(false);
+  const [isFindingDetours, setIsFindingDetours] = useState(false);
 
   useEffect(() => {
     if (!isDirty) {
@@ -1488,9 +1669,16 @@ function EdgeEditorPanel({
       </div>
       <div className="p-3.5 space-y-3">
         <div className="px-2.5 py-1.5 rounded-[3px] bg-[#1E1919] border border-[#332B2B] text-xs text-[#F5F0EE] font-medium leading-snug">
-          {fromNode?.name ?? edge.from}
-          <span className="mx-1.5 text-[#8C7E7A]">↔</span>
-          {toNode?.name ?? edge.to}
+          <div>
+            {fromNode?.name ?? edge.from}
+            <span className="mx-1.5 text-[#8C7E7A]">↔</span>
+            {toNode?.name ?? edge.to}
+          </div>
+          {edge.branchLabel && (
+            <div className="mt-1 text-[10px] font-mono text-[#F59E0B]">
+              {edge.branchLabel}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-2 gap-2.5">
@@ -1551,9 +1739,33 @@ function EdgeEditorPanel({
           {isRecalculating
             ? "Menghitung ulang..."
             : followRoads
-              ? "Hitung Ulang Rute Jalan (OSRM)"
+              ? "Hitung Ulang Rute Jalan"
               : "Hitung Ulang Estimasi Jalan (35 km/jam)"}
         </button>
+
+        {onFindDetours && (
+          <button
+            type="button"
+            disabled={isFindingDetours}
+            onClick={async () => {
+              setIsFindingDetours(true);
+              try {
+                await onFindDetours();
+              } finally {
+                setIsFindingDetours(false);
+              }
+            }}
+            className="w-full h-8 px-2.5 rounded-[3px] border border-[#332B2B] bg-[#1E1919] hover:bg-[#282222] disabled:opacity-60 text-[11px] font-medium text-[#F59E0B] inline-flex items-center justify-center gap-1.5 cursor-pointer"
+          >
+            <GitFork
+              className={`w-3.5 h-3.5 ${isFindingDetours ? "animate-pulse" : ""}`}
+              strokeWidth={1.75}
+            />
+            {isFindingDetours
+              ? "Mencari jalur memutar..."
+              : "Cari Jalur Memutar (Percabangan)"}
+          </button>
+        )}
 
         <div className="flex items-center justify-between pt-1.5 border-t border-[#332B2B]">
           <button

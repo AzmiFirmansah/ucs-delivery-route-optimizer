@@ -11,7 +11,11 @@ import {
   formatDurationMin,
   getCriterionMode,
 } from "./utils/geo";
-import { fetchRoadSegment, getVehicleModeMeta } from "./utils/roadRouting";
+import {
+  fetchRoadAlternatives,
+  fetchRoadSegment,
+  getVehicleModeMeta,
+} from "./utils/roadRouting";
 import { runShortestPathUCS } from "./algorithms/ucsAlgorithm";
 
 const DEFAULT_WEIGHTS = { w1: 1.0, w2: 0.0 };
@@ -31,6 +35,7 @@ export default function App() {
   const [pendingRoadCount, setPendingRoadCount] = useState(0);
   const [showEdgeLabels, setShowEdgeLabels] = useState(true);
   const [followRoads, setFollowRoads] = useState(true);
+  const [includeDetours, setIncludeDetours] = useState(true);
   const [selectedEdgeId, setSelectedEdgeId] = useState(null);
 
   const [inspectorOpen, setInspectorOpen] = useState(true);
@@ -337,6 +342,191 @@ export default function App() {
       .finally(() => {
         setPendingRoadCount((c) => Math.max(0, c - 1));
       });
+  };
+
+  const buildDetourEdges = (baseEdge, routes) => {
+    if (!Array.isArray(routes) || routes.length <= 1) return [];
+    const basePairId = createEdgeId(baseEdge.from, baseEdge.to);
+    return routes.slice(1).map((alt, idx) => ({
+      id: `${basePairId}__alt-${idx + 1}`,
+      from: baseEdge.from,
+      to: baseEdge.to,
+      distanceKm: alt.distanceKm,
+      durationMin: alt.durationMin,
+      isManual: false,
+      geometry: alt.geometry,
+      isRoadSnapped: true,
+      isDetour: true,
+      branchLabel: `Jalur Memutar ${idx + 1}`,
+    }));
+  };
+
+  const handleToggleDetours = () => {
+    const nextValue = !includeDetours;
+    setIncludeDetours(nextValue);
+
+    if (!nextValue) {
+      const hadDetours = edges.some((e) => e.isDetour);
+      if (hadDetours) {
+        setEdges((prev) =>
+          prev
+            .filter((e) => !e.isDetour)
+            .map((e) => (e.branchLabel ? { ...e, branchLabel: undefined } : e)),
+        );
+        if (selectedEdgeId && selectedEdgeId.includes("__alt-")) {
+          setSelectedEdgeId(null);
+        }
+        markRouteStale();
+        setStatusNotice(
+          "Jalur memutar disembunyikan. Hanya jalur utama yang ditampilkan.",
+        );
+      } else {
+        setStatusNotice("Mode jalur memutar dimatikan.");
+      }
+      return;
+    }
+
+    if (!followRoads || edges.length === 0) {
+      setStatusNotice(
+        "Mode jalur memutar aktif. Hubungkan titik untuk mencari percabangan jalur.",
+      );
+      return;
+    }
+
+    const primaryEdges = edges.filter((e) => !e.isDetour);
+    if (primaryEdges.length === 0) return;
+
+    const modeMeta = getVehicleModeMeta(vehicleMode);
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const reqVersions = new Map();
+    for (const edge of primaryEdges) {
+      reqVersions.set(edge.id, bumpEdgeReqVersion(edge.id));
+    }
+
+    setPendingRoadCount((c) => c + 1);
+    setStatusNotice(
+      `Mencari jalur memutar (${modeMeta.label}) untuk ${primaryEdges.length} ruas terhubung...`,
+    );
+
+    Promise.all(
+      primaryEdges.map(async (edge) => {
+        const fromNode = nodeMap.get(edge.from);
+        const toNode = nodeMap.get(edge.to);
+        if (!fromNode || !toNode) return { edge, routes: [] };
+        const routes = await fetchRoadAlternatives(fromNode, toNode, {
+          vehicleMode,
+        });
+        return { edge, routes };
+      }),
+    )
+      .then((results) => {
+        let addedDetours = 0;
+        const detourMap = new Map();
+        const primaryUpdateMap = new Map();
+
+        for (const { edge, routes } of results) {
+          const expectedVer = reqVersions.get(edge.id);
+          if (
+            expectedVer === undefined ||
+            edgeReqVersionRef.current.get(edge.id) !== expectedVer ||
+            routes.length === 0
+          ) {
+            continue;
+          }
+          if (routes.length > 1) {
+            primaryUpdateMap.set(edge.id, "Jalur Utama");
+            const detours = buildDetourEdges(edge, routes);
+            detourMap.set(createEdgeId(edge.from, edge.to), detours);
+            addedDetours += detours.length;
+          }
+        }
+
+        if (addedDetours === 0) {
+          setStatusNotice(
+            `Tidak ditemukan jalur memutar tambahan pada ruas saat ini.`,
+          );
+          return;
+        }
+
+        setEdges((currEdges) => {
+          const baseEdges = currEdges
+            .filter((e) => !e.isDetour)
+            .map((e) =>
+              primaryUpdateMap.has(e.id)
+                ? { ...e, branchLabel: primaryUpdateMap.get(e.id) }
+                : e,
+            );
+          const allDetours = Array.from(detourMap.values()).flat();
+          return [...baseEdges, ...allDetours];
+        });
+        markRouteStale();
+        setStatusNotice(
+          `${addedDetours} jalur memutar (${modeMeta.label}) ditambahkan sebagai percabangan.`,
+        );
+      })
+      .finally(() => {
+        setPendingRoadCount((c) => Math.max(0, c - 1));
+      });
+  };
+
+  const handleFindDetoursForEdge = async (edgeId) => {
+    const targetEdge = edges.find((e) => e.id === edgeId);
+    if (!targetEdge) return;
+    const fromNode = nodes.find((n) => n.id === targetEdge.from);
+    const toNode = nodes.find((n) => n.id === targetEdge.to);
+    if (!fromNode || !toNode) return;
+
+    const modeMeta = getVehicleModeMeta(vehicleMode);
+    const basePairId = createEdgeId(targetEdge.from, targetEdge.to);
+    setPendingRoadCount((c) => c + 1);
+    setStatusNotice(
+      `Mencari jalur memutar ${modeMeta.label} antara ${fromNode.name} ↔ ${toNode.name}...`,
+    );
+
+    try {
+      const routes = await fetchRoadAlternatives(fromNode, toNode, {
+        vehicleMode,
+      });
+      if (routes.length <= 1) {
+        setStatusNotice(
+          `Hanya ditemukan 1 jalur jalan raya antara ${fromNode.name} ↔ ${toNode.name}.`,
+        );
+        return;
+      }
+
+      const detours = buildDetourEdges(targetEdge, routes);
+      setEdges((currEdges) => {
+        const filtered = currEdges
+          .filter(
+            (e) =>
+              !(e.isDetour && createEdgeId(e.from, e.to) === basePairId),
+          )
+          .map((e) =>
+            e.id === basePairId
+              ? {
+                  ...e,
+                  branchLabel: "Jalur Utama",
+                  geometry: routes[0].geometry,
+                  isRoadSnapped: true,
+                  ...(e.isManual
+                    ? {}
+                    : {
+                        distanceKm: routes[0].distanceKm,
+                        durationMin: routes[0].durationMin,
+                      }),
+                }
+              : e,
+          );
+        return [...filtered, ...detours];
+      });
+      setIncludeDetours(true);
+      markRouteStale();
+      setStatusNotice(
+        `Ditemukan ${detours.length} jalur memutar antara ${fromNode.name} ↔ ${toNode.name}.`,
+      );
+    } finally {
+      setPendingRoadCount((c) => Math.max(0, c - 1));
+    }
   };
 
   const handleChangeVehicleMode = (nextMode) => {
@@ -651,13 +841,20 @@ export default function App() {
 
     setPendingRoadCount((c) => c + 1);
     setStatusNotice(
-      `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat. Mengambil rute nyata ${modeMeta.label}...`,
+      `Jalur ${fromNode.name} ↔ ${toNode.name} dibuat. Mengambil rute nyata ${modeMeta.label}${includeDetours ? " & percabangan memutar" : ""}...`,
     );
 
     const reqVer = bumpEdgeReqVersion(edgeId);
-    fetchRoadSegment(fromNode, toNode, { vehicleMode })
-      .then((road) => {
+    const roadPromise = includeDetours
+      ? fetchRoadAlternatives(fromNode, toNode, { vehicleMode })
+      : fetchRoadSegment(fromNode, toNode, { vehicleMode }).then((r) =>
+          r ? [r] : [],
+        );
+
+    roadPromise
+      .then((routes) => {
         if (edgeReqVersionRef.current.get(edgeId) !== reqVer) return;
+        const road = routes?.[0];
         if (!road) {
           setStatusNotice(
             `Jalur ${fromNode.name} ↔ ${toNode.name} memakai estimasi lokal ${modeMeta.label} (${formatDistanceKm(distanceKm)}, ${formatDurationMin(durationMin)}).`,
@@ -665,13 +862,16 @@ export default function App() {
           return;
         }
 
-        setEdges((currEdges) =>
-          currEdges.map((edge) => {
+        const detours = includeDetours ? buildDetourEdges(newEdge, routes) : [];
+
+        setEdges((currEdges) => {
+          const updated = currEdges.map((edge) => {
             if (edge.id !== edgeId) return edge;
             return {
               ...edge,
               geometry: road.geometry,
               isRoadSnapped: true,
+              ...(detours.length > 0 ? { branchLabel: "Jalur Utama" } : {}),
               ...(edge.isManual
                 ? {}
                 : {
@@ -679,10 +879,14 @@ export default function App() {
                     durationMin: road.durationMin,
                   }),
             };
-          }),
-        );
+          });
+          return detours.length > 0 ? [...updated, ...detours] : updated;
+        });
+
         setStatusNotice(
-          `Jalur ${modeMeta.label} ${fromNode.name} ↔ ${toNode.name} siap (${formatDistanceKm(road.distanceKm)}, ${formatDurationMin(road.durationMin)}).`,
+          detours.length > 0
+            ? `Jalur ${modeMeta.label} ${fromNode.name} ↔ ${toNode.name} siap (${formatDistanceKm(road.distanceKm)}) + ${detours.length} cabang jalur memutar.`
+            : `Jalur ${modeMeta.label} ${fromNode.name} ↔ ${toNode.name} siap (${formatDistanceKm(road.distanceKm)}, ${formatDurationMin(road.durationMin)}).`,
         );
       })
       .finally(() => {
@@ -911,6 +1115,8 @@ export default function App() {
           onToggleEdgeLabels={() => setShowEdgeLabels((prev) => !prev)}
           followRoads={followRoads}
           onToggleFollowRoads={() => setFollowRoads((prev) => !prev)}
+          includeDetours={includeDetours}
+          onToggleDetours={handleToggleDetours}
           fitTrigger={fitTrigger}
           statusNotice={statusNotice}
           onAddNode={handleAddNode}
@@ -919,6 +1125,7 @@ export default function App() {
           onConnectNodes={handleConnectNodes}
           onUpdateEdge={handleUpdateEdge}
           onRecalculateEdge={handleRecalculateEdge}
+          onFindDetoursForEdge={handleFindDetoursForEdge}
           onDeleteEdge={handleDeleteEdge}
           selectedEdgeId={selectedEdgeId}
           onSelectEdge={setSelectedEdgeId}
